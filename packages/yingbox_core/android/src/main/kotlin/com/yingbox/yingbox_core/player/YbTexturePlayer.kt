@@ -12,6 +12,8 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.exoplayer.ExoPlayer
 import io.flutter.view.TextureRegistry
@@ -83,6 +85,10 @@ internal class YbTexturePlayer(
                 if (isPlaying) startTicker() else stopTicker()
             }
 
+            override fun onTracksChanged(tracks: Tracks) {
+                send(mapOf("type" to "audioTracks", "tracks" to audioTracks()))
+            }
+
             override fun onVideoSizeChanged(videoSize: VideoSize) {
                 if (videoSize.width <= 0 || videoSize.height <= 0) return
                 videoWidth = videoSize.width
@@ -135,6 +141,88 @@ internal class YbTexturePlayer(
     override fun setSpeed(speed: Float) {
         if (released) return
         player.playbackParameters = PlaybackParameters(speed.coerceIn(0.25f, 8f))
+    }
+
+    override fun audioTracks(): List<Map<String, Any?>> {
+        if (released) return emptyList()
+        val result = mutableListOf<Map<String, Any?>>()
+        for (group in player.currentTracks.groups) {
+            if (group.type != C.TRACK_TYPE_AUDIO) continue
+            for (i in 0 until group.length) {
+                if (!group.isTrackSupported(i)) continue
+                val format = group.getTrackFormat(i)
+                result.add(
+                    mapOf(
+                        "index" to result.size,
+                        "label" to trackLabel(format, result.size + 1),
+                        "language" to format.language,
+                        "channels" to format.channelCount,
+                        "selected" to group.isTrackSelected(i),
+                    )
+                )
+            }
+        }
+        return result
+    }
+
+    override fun selectAudioTrack(index: Int): Boolean {
+        if (released) return false
+        val target = if (index < 0) null else findAudioTrack(index) ?: return false
+        val builder = player.trackSelectionParameters.buildUpon()
+        if (target == null) {
+            // 恢复自动：清掉音频类型的人工选择
+            builder.clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+        } else {
+            builder.setOverrideForType(
+                TrackSelectionOverride(target.first, listOf(target.second))
+            )
+        }
+        player.trackSelectionParameters = builder.build()
+        return true
+    }
+
+    /** 与 audioTracks() 同一套遍历顺序，保证下标能对上 */
+    private fun findAudioTrack(index: Int): Pair<androidx.media3.common.TrackGroup, Int>? {
+        var cursor = 0
+        for (group in player.currentTracks.groups) {
+            if (group.type != C.TRACK_TYPE_AUDIO) continue
+            for (i in 0 until group.length) {
+                if (!group.isTrackSupported(i)) continue
+                if (cursor == index) return group.mediaTrackGroup to i
+                cursor++
+            }
+        }
+        return null
+    }
+
+    private fun trackLabel(format: androidx.media3.common.Format, ordinal: Int): String {
+        val explicit = format.label?.trim().orEmpty()
+        val language = when (format.language?.lowercase()) {
+            "zh", "chi", "zho", "cmn" -> "中文"
+            "yue" -> "粤语"
+            "en", "eng" -> "英语"
+            "ja", "jpn" -> "日语"
+            "ko", "kor" -> "韩语"
+            "fr", "fra", "fre" -> "法语"
+            "de", "deu", "ger" -> "德语"
+            "es", "spa" -> "西班牙语"
+            "ru", "rus" -> "俄语"
+            "pt", "por" -> "葡萄牙语"
+            "it", "ita" -> "意大利语"
+            else -> format.language?.takeIf { it.isNotBlank() }?.uppercase()
+        }
+        val name = listOfNotNull(
+            explicit.takeIf { it.isNotEmpty() },
+            language,
+        ).joinToString(" · ").ifEmpty { "音轨 $ordinal" }
+        val suffix = when {
+            format.channelCount >= 8 -> "7.1"
+            format.channelCount == 6 -> "5.1"
+            format.channelCount == 2 -> "立体声"
+            format.channelCount == 1 -> "单声道"
+            else -> null
+        }
+        return if (suffix == null) name else "$name · $suffix"
     }
 
     override fun release() {

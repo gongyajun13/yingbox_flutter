@@ -62,8 +62,40 @@ class YbPlayerEvent {
   /// 视频自带旋转角（0/90/180/270），由 Dart 侧旋转显示。
   int get rotation => (data['rotation'] as num?)?.toInt() ?? 0;
   bool get isPlaying => data['playing'] as bool? ?? false;
+
+  /// audioTracks 事件随带的最新音轨列表
+  List<YbAudioTrack> get audioTracks => (data['tracks'] as List? ?? const [])
+      .whereType<Map>()
+      .map(YbAudioTrack.fromMap)
+      .toList();
+
   String? get state => data['state'] as String?;
   String? get message => data['message'] as String?;
+}
+
+/// 一条可切换的音轨（由内核上报，label 已本地化）。
+class YbAudioTrack {
+  const YbAudioTrack({
+    required this.index,
+    required this.label,
+    required this.selected,
+    this.language,
+    this.channels = 0,
+  });
+
+  factory YbAudioTrack.fromMap(Map<dynamic, dynamic> map) => YbAudioTrack(
+    index: (map['index'] as num?)?.toInt() ?? 0,
+    label: map['label'] as String? ?? '音轨',
+    selected: map['selected'] as bool? ?? false,
+    language: map['language'] as String?,
+    channels: (map['channels'] as num?)?.toInt() ?? 0,
+  );
+
+  final int index;
+  final String label;
+  final bool selected;
+  final String? language;
+  final int channels;
 }
 
 /// 播放内核：ExoPlayer 覆盖主流容器，ijkplayer 兜底 WMV/ASF/RM/RMVB。
@@ -167,6 +199,34 @@ class YbPlayer {
 
   Future<void> setSpeed(double speed) =>
       _channel.invokeMethod('setSpeed', {'playerId': playerId, 'speed': speed});
+
+  /// 当前媒体的音轨列表；只有一条或内核不支持时返回空列表。
+  Future<List<YbAudioTrack>> listAudioTracks() async {
+    try {
+      final raw = await _channel.invokeListMethod<dynamic>('listAudioTracks', {
+        'playerId': playerId,
+      });
+      return (raw ?? const [])
+          .whereType<Map>()
+          .map(YbAudioTrack.fromMap)
+          .toList();
+    } on PlatformException {
+      return const [];
+    }
+  }
+
+  /// 切到第 [index] 条音轨，-1 恢复自动；native 返回 false 表示没生效。
+  Future<bool> selectAudioTrack(int index) async {
+    try {
+      return await _channel.invokeMethod<bool>('selectAudioTrack', {
+            'playerId': playerId,
+            'index': index,
+          }) ??
+          false;
+    } on PlatformException {
+      return false;
+    }
+  }
 
   Future<void> dispose() async {
     final controller = _channels.remove(playerId);

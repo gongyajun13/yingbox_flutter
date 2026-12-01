@@ -20,5 +20,11 @@ internal interface YbPlayerHandle {
 
     fun setSpeed(speed: Float)
 
+    /** 可切换的音轨；空列表表示只有一条或当前内核不支持。 */
+    fun audioTracks(): List<Map<String, Any?>>
+
+    /** 切到第 index 条音轨；index < 0 表示恢复自动选择。返回是否生效。 */
+    fun selectAudioTrack(index: Int): Boolean
+
     fun release()
 }

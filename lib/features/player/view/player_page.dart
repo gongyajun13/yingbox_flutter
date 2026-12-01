@@ -15,11 +15,12 @@ import '../../../core/system/yb_device_control.dart';
 import '../../../core/theme/yb_theme.dart';
 import '../../../data/repo/progress_repository.dart';
 import '../../home/data/demo_feed.dart';
+import '../data/subtitle_parser.dart';
 import '../../library/data/video_item.dart' show formatClock;
 import '../../library/state/library_providers.dart';
 
-/// 工具面板页签：选集 / 播放（顺序+连播）/ 定时
-enum _PanelTab { episodes, playback, sleep }
+/// 工具面板页签：选集 / 字幕 / 音轨 / 播放（顺序+连播）/ 定时
+enum _PanelTab { episodes, subtitle, audio, playback, sleep }
 
 /// 播放顺序，与原生 YbPlaybackMode 一致
 enum _PlaybackMode {
@@ -137,6 +138,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   static const String _speedKey = 'yb.playbackSpeed';
   static const String _autoNextKey = 'yb.autoNext';
   static const String _modeKey = 'yb.playbackMode';
+  static const String _subEnabledKey = 'yb.subEnabled';
+  static const String _subSizeKey = 'yb.subSize';
   static const String _sleepMinutesKey = 'yb.sleepMinutes';
   static const String _sleepDeadlineKey = 'yb.sleepDeadline';
 
@@ -159,6 +162,19 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   DateTime? _sleepDeadline;
   int _sleepRemaining = 0;
   Timer? _sleepTimer;
+
+  // ---- 外挂字幕 ----
+  static const List<double> _subSizes = [14, 17, 20];
+  bool _subEnabled = true;
+  int _subSizeIdx = 1;
+  bool _subLoading = false;
+  List<SubtitleCue> _cues = const [];
+  String? _subLabel;
+  String? _manualSubUri;
+
+  // ---- 音轨 ----
+  List<YbAudioTrack> _audioTracks = const [];
+  bool _audioTracksLoading = false;
 
   // ---- 工具面板：null=收起 ----
   _PanelTab? _panelTab;
@@ -210,6 +226,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       (m) => m.name == prefs.getString(_modeKey),
       orElse: () => _PlaybackMode.sequential,
     );
+    _subEnabled = prefs.getBool(_subEnabledKey) ?? true;
+    _subSizeIdx = (prefs.getInt(_subSizeKey) ?? 1).clamp(0, 2);
     _restoreSleep(prefs);
     if (!_demo) _loadQueue();
     if (_demo) {
@@ -224,6 +242,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       _buffering = true;
       _repo = ref.read(progressRepositoryProvider);
       _bindPlayer();
+      _resolveSubtitle();
       _saveTimer = Timer.periodic(
         const Duration(seconds: 5),
         (_) => _saveProgress(),
@@ -305,12 +324,19 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       _orientationDecided = false;
       _resumeMs = null;
       _panelTab = null;
+      _cues = const [];
+      _subLabel = null;
+      _subLoading = false;
+      _manualSubUri = null;
+      _audioTracks = const [];
+      _audioTracksLoading = false;
     });
     await old?.dispose();
     if (!mounted) return;
     _kb.repeat(reverse: true);
     await _bindPlayer();
     _loadCover(v.id);
+    _resolveSubtitle();
   }
 
   Future<void> _loadCover(String id) async {
@@ -634,6 +660,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
             _pendingPlay = true;
             _player?.pause();
           }
+          _loadAudioTracks();
         }
       case 'playing':
         setState(() => _playing = event.isPlaying);
@@ -652,6 +679,11 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         });
         // 拿到真实时长之后再决定要不要续播，避免用假时长落位
         _consumeResume();
+      case 'audioTracks':
+        setState(() {
+          _audioTracks = event.audioTracks;
+          _audioTracksLoading = false;
+        });
       case 'videoSize':
         final w = event.videoWidth;
         final h = event.videoHeight;
@@ -699,6 +731,147 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     setState(() => _speed = v);
     _player?.setSpeed(v);
     ref.read(preferencesProvider).setDouble(_speedKey, v);
+  }
+
+
+  // ---------------------------------------------------------------------------
+  // 外挂字幕：原生负责找文件与解码，这里负责解析、记忆与渲染
+  // ---------------------------------------------------------------------------
+
+  String _manualSubKey(String id) => 'yb.sub.$id';
+  String _manualSubNameKey(String id) => 'yb.subName.$id';
+
+  /// 打开播放 / 切集时确定字幕来源：手动指定优先，否则用同目录同名的第一条
+  Future<void> _resolveSubtitle() async {
+    final id = _videoId;
+    final uri = _uri;
+    if (id == null || uri == null) return;
+    final prefs = ref.read(preferencesProvider);
+    _manualSubUri = prefs.getString(_manualSubKey(id));
+    if (!_subEnabled) return;
+
+    setState(() {
+      _cues = const [];
+      _subLabel = null;
+      _subLoading = true;
+    });
+
+    YbSubtitleFile? file;
+    final manual = _manualSubUri;
+    if (manual != null && manual.isNotEmpty) {
+      final name = prefs.getString(_manualSubNameKey(id)) ?? '字幕文件';
+      file = YbSubtitleFile(uri: manual, name: name, label: '手动：$name');
+    } else {
+      final files = await YbSubtitle.listFor(uri);
+      if (files.isNotEmpty) file = files.first;
+    }
+    if (!mounted || _videoId != id) return;
+
+    if (file == null) {
+      setState(() {
+        _subLoading = false;
+        _subLabel = '未找到同名字幕';
+      });
+      return;
+    }
+    await _loadSubtitleFile(file, id);
+  }
+
+  Future<void> _loadSubtitleFile(YbSubtitleFile file, String id) async {
+    final decoded = await YbSubtitle.read(file.uri);
+    if (!mounted || _videoId != id) return;
+    final cues = decoded == null
+        ? const <SubtitleCue>[]
+        : parseSubtitles(decoded.text);
+    setState(() {
+      _subLoading = false;
+      _subLabel = decoded == null ? '字幕读取失败' : file.label;
+      _cues = cues;
+    });
+  }
+
+  /// 手动挑一个字幕文件，并记住到这一集，下次直接复用
+  Future<void> _pickSubtitle() async {
+    final id = _videoId;
+    if (id == null) return;
+    final file = await YbSubtitle.pick();
+    if (file == null || !mounted || _videoId != id) return;
+    final prefs = ref.read(preferencesProvider);
+    prefs.setString(_manualSubKey(id), file.uri);
+    prefs.setString(_manualSubNameKey(id), file.name);
+    _manualSubUri = file.uri;
+    setState(() {
+      _subLoading = true;
+      _subLabel = file.label;
+    });
+    await _loadSubtitleFile(file, id);
+  }
+
+  /// 忘掉手动指定的字幕，回到同目录自动匹配
+  Future<void> _clearManualSubtitle() async {
+    final id = _videoId;
+    if (id == null) return;
+    final prefs = ref.read(preferencesProvider);
+    prefs.remove(_manualSubKey(id));
+    prefs.remove(_manualSubNameKey(id));
+    _manualSubUri = null;
+    await _resolveSubtitle();
+  }
+
+  void _setSubEnabled(bool on) {
+    if (on == _subEnabled) return;
+    ref.read(preferencesProvider).setBool(_subEnabledKey, on);
+    setState(() {
+      _subEnabled = on;
+      if (!on) {
+        _cues = const [];
+        _subLabel = null;
+        _subLoading = false;
+      }
+    });
+    if (on) _resolveSubtitle();
+  }
+
+  void _setSubSize(int index) {
+    final next = index.clamp(0, _subSizes.length - 1);
+    if (next == _subSizeIdx) return;
+    setState(() => _subSizeIdx = next);
+    ref.read(preferencesProvider).setInt(_subSizeKey, next);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 音轨：能力全部来自内核，这里只做列表与切换
+  // ---------------------------------------------------------------------------
+
+  Future<void> _loadAudioTracks() async {
+    final player = _player;
+    if (player == null) return;
+    setState(() => _audioTracksLoading = true);
+    final tracks = await player.listAudioTracks();
+    if (!mounted || _player != player) return;
+    setState(() {
+      _audioTracks = tracks;
+      _audioTracksLoading = false;
+    });
+  }
+
+  Future<void> _selectAudioTrack(int index) async {
+    final player = _player;
+    if (player == null) return;
+    final ok = await player.selectAudioTrack(index);
+    if (!mounted) return;
+    if (!ok) {
+      setState(() => _audioTracksLoading = false);
+      return;
+    }
+    await _loadAudioTracks();
+  }
+
+  /// 音轨底边与字幕共用同一套避让规则
+  double _subtitleBottom(double safeBottom, bool landscape) {
+    if (_panelTab != null) return safeBottom + (landscape ? 196 : 268);
+    if (_controlsVisible) return safeBottom + (landscape ? 74 : 104);
+    return safeBottom + 22;
   }
 
   /// 倍速：在按钮上方弹出与按钮同宽的气泡，点档即选并收起
@@ -1467,7 +1640,19 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                   ),
                 ),
 
-              // 工具面板：选集 / 播放顺序与连播 / 定时关闭
+              // 外挂字幕：自绘在画面下方，控制栏 / 面板出现时上抬避让
+              if (_subEnabled && _cues.isNotEmpty)
+                Positioned(
+                  left: 20,
+                  right: 20,
+                  bottom: _subtitleBottom(padding.bottom, landscape),
+                  child: _SubtitleLine(
+                    text: cueTextAt(_cues, _position),
+                    fontSize: _subSizes[_subSizeIdx],
+                  ),
+                ),
+
+              // 工具面板：选集 / 字幕 / 播放顺序与连播 / 定时关闭
               if (_panelTab != null && _controlsVisible)
                 Positioned(
                   left: landscape ? 30 : 18,
@@ -1486,6 +1671,11 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                         autoNext: _autoNext,
                         sleepMinutes: _sleepMinutes,
                         sleepRemaining: _sleepRemaining,
+                        subEnabled: _subEnabled,
+                        subSizeIdx: _subSizeIdx,
+                        subLabel: _subLabel,
+                        subLoading: _subLoading,
+                        hasManualSub: _manualSubUri != null,
                         onTab: (t) => setState(() => _panelTab = t),
                         onPickEpisode: (i) => _switchTo(_queue[i]),
                         onMode: _selectMode,
@@ -1496,6 +1686,16 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                               .setBool(_autoNextKey, v);
                         }),
                         onSleep: _setSleep,
+                        audioTracks: _audioTracks,
+                        audioTracksLoading: _audioTracksLoading,
+                        audioHint: _engine == YbEngine.ijk
+                            ? '当前内核不支持切换音轨'
+                            : '这条视频只有一条音轨',
+                        onAudioTrack: _selectAudioTrack,
+                        onSubEnabled: _setSubEnabled,
+                        onSubSize: _setSubSize,
+                        onPickSubtitle: _pickSubtitle,
+                        onClearManualSub: _clearManualSubtitle,
                       ),
                     ),
                   ),
@@ -2573,7 +2773,52 @@ class _SpeedPopState extends State<_SpeedPop> {
   }
 }
 
-/// 播放工具面板：选集 / 播放顺序与连播 / 定时关闭。
+/// 自绘字幕：白字 + 黑描边 + 淡衬底，空文本时整块不占位。
+/// 不用原生字幕轨，硬解 / 软解两套内核表现一致。
+class _SubtitleLine extends StatelessWidget {
+  const _SubtitleLine({required this.text, required this.fontSize});
+
+  final String? text;
+  final double fontSize;
+
+  @override
+  Widget build(BuildContext context) {
+    final value = text;
+    if (value == null || value.isEmpty) return const SizedBox.shrink();
+    return IgnorePointer(
+      child: Center(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxWidth: MediaQuery.sizeOf(context).width * 0.88,
+          ),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+            decoration: BoxDecoration(
+              color: Colors.black.withValues(alpha: 0.28),
+              borderRadius: BorderRadius.circular(5),
+            ),
+            child: Text(
+              value,
+              textAlign: TextAlign.center,
+              style: YbText.body.copyWith(
+                fontSize: fontSize,
+                height: 1.32,
+                fontWeight: FontWeight.w500,
+                color: YbColors.text,
+                shadows: const [
+                  Shadow(color: Colors.black, blurRadius: 5),
+                  Shadow(color: Colors.black, blurRadius: 2),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 播放工具面板：选集 / 字幕 / 播放顺序与连播 / 定时关闭。
 /// 与倍速气泡同一套材质（模糊 + 半透明 + 细边框），贴在底栏上方。
 class _ToolsPanel extends StatelessWidget {
   const _ToolsPanel({
@@ -2584,11 +2829,24 @@ class _ToolsPanel extends StatelessWidget {
     required this.autoNext,
     required this.sleepMinutes,
     required this.sleepRemaining,
+    required this.subEnabled,
+    required this.subSizeIdx,
+    required this.subLabel,
+    required this.subLoading,
+    required this.hasManualSub,
+    required this.audioTracks,
+    required this.audioTracksLoading,
+    required this.audioHint,
     required this.onTab,
     required this.onPickEpisode,
     required this.onMode,
     required this.onAutoNext,
     required this.onSleep,
+    required this.onSubEnabled,
+    required this.onSubSize,
+    required this.onPickSubtitle,
+    required this.onClearManualSub,
+    required this.onAudioTrack,
   });
 
   final _PanelTab tab;
@@ -2598,11 +2856,24 @@ class _ToolsPanel extends StatelessWidget {
   final bool autoNext;
   final int sleepMinutes;
   final int sleepRemaining;
+  final bool subEnabled;
+  final int subSizeIdx;
+  final String? subLabel;
+  final bool subLoading;
+  final bool hasManualSub;
+  final List<YbAudioTrack> audioTracks;
+  final bool audioTracksLoading;
+  final String audioHint;
   final ValueChanged<_PanelTab> onTab;
   final ValueChanged<int> onPickEpisode;
   final ValueChanged<_PlaybackMode> onMode;
   final ValueChanged<bool> onAutoNext;
   final ValueChanged<int> onSleep;
+  final ValueChanged<bool> onSubEnabled;
+  final ValueChanged<int> onSubSize;
+  final VoidCallback onPickSubtitle;
+  final VoidCallback onClearManualSub;
+  final ValueChanged<int> onAudioTrack;
 
   @override
   Widget build(BuildContext context) {
@@ -2623,6 +2894,8 @@ class _ToolsPanel extends StatelessWidget {
               Row(
                 children: [
                   _tab(_PanelTab.episodes, '选集'),
+                  _tab(_PanelTab.subtitle, '字幕'),
+                  _tab(_PanelTab.audio, '音轨'),
                   _tab(_PanelTab.playback, '播放'),
                   _tab(_PanelTab.sleep, '定时'),
                 ],
@@ -2646,6 +2919,129 @@ class _ToolsPanel extends StatelessWidget {
                           itemCount: queue.length,
                           itemBuilder: (_, i) => _episodeRow(i),
                         ),
+                ),
+                _PanelTab.subtitle => Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 2),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      _section('字幕', [
+                        _ToolChip(
+                          label: '开',
+                          selected: subEnabled,
+                          onTap: () => onSubEnabled(true),
+                        ),
+                        _ToolChip(
+                          label: '关',
+                          selected: !subEnabled,
+                          onTap: () => onSubEnabled(false),
+                        ),
+                      ]),
+                      _section('字号', [
+                        for (var i = 0; i < 3; i++)
+                          _ToolChip(
+                            label: const ['小', '中', '大'][i],
+                            selected: subSizeIdx == i,
+                            onTap: () => onSubSize(i),
+                          ),
+                      ]),
+                      _section('来源', [
+                        ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 230),
+                          child: Text(
+                            subLabel ??
+                                (subEnabled
+                                    ? (subLoading ? '读取中…' : '未找到同名字幕')
+                                    : '已关闭'),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: YbText.caption.copyWith(
+                              fontSize: 11.5,
+                              color: YbColors.text.withValues(alpha: 0.5),
+                            ),
+                          ),
+                        ),
+                      ]),
+                      Padding(
+                        padding: const EdgeInsets.only(left: 6, right: 6, top: 2),
+                        child: Row(
+                          children: [
+                            _ToolChip(
+                              label: '选择字幕文件',
+                              selected: false,
+                              onTap: onPickSubtitle,
+                            ),
+                            if (hasManualSub) ...[
+                              const SizedBox(width: 6),
+                              _ToolChip(
+                                label: '清除',
+                                selected: false,
+                                onTap: onClearManualSub,
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                _PanelTab.audio => Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 2),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (audioTracks.length > 1)
+                        _section('音轨', [
+                          for (final track in audioTracks)
+                            _ToolChip(
+                              label: track.label,
+                              selected: track.selected,
+                              onTap: () => onAudioTrack(track.index),
+                            ),
+                        ])
+                      else
+                        Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 10,
+                          ),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  audioTracksLoading ? '读取中…' : audioHint,
+                                  style: YbText.caption.copyWith(
+                                    fontSize: 11.5,
+                                    color: YbColors.text.withValues(
+                                      alpha: 0.42,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      if (audioTracks.length > 1)
+                        Padding(
+                          padding: const EdgeInsets.only(
+                            left: 6,
+                            right: 6,
+                            top: 2,
+                          ),
+                          child: Row(
+                            children: [
+                              Text(
+                                '选中即生效，画面不中断',
+                                style: YbText.caption.copyWith(
+                                  fontSize: 10.5,
+                                  color: YbColors.text.withValues(alpha: 0.32),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                    ],
+                  ),
                 ),
                 _PanelTab.playback => Padding(
                   padding: const EdgeInsets.symmetric(vertical: 2),

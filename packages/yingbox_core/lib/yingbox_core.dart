@@ -1,2 +1,3 @@
 export 'src/yb_media.dart';
 export 'src/yb_player.dart';
+export 'src/yb_subtitle.dart';

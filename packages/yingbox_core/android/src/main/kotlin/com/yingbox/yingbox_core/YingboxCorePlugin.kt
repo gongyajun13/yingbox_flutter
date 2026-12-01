@@ -6,11 +6,13 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentSender
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import com.yingbox.yingbox_core.media.YbMediaStore
+import com.yingbox.yingbox_core.media.YbSubtitles
 import com.yingbox.yingbox_core.player.YbIjkTexturePlayer
 import com.yingbox.yingbox_core.player.YbPlayerHandle
 import com.yingbox.yingbox_core.player.YbTexturePlayer
@@ -62,6 +64,7 @@ class YingboxCorePlugin :
     private var pendingWriteResult: Result? = null
     private var pendingEdit: PendingEdit? = null
     private var pendingManageResult: Result? = null
+    private var pendingSubtitleResult: Result? = null
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         textureRegistry = binding.textureRegistry
@@ -127,6 +130,23 @@ class YingboxCorePlugin :
                 playerOf(call)?.setSpeed((call.argument<Double>("speed") ?: 1.0).toFloat())
                 result.success(null)
             }
+            "listAudioTracks" -> {
+                val player = playerOf(call)
+                if (player == null) {
+                    result.error("bad_args", "播放器不存在", null)
+                } else {
+                    result.success(player.audioTracks())
+                }
+            }
+            "selectAudioTrack" -> {
+                val player = playerOf(call)
+                if (player == null) {
+                    result.error("bad_args", "播放器不存在", null)
+                } else {
+                    val index = call.argument<Number>("index")?.toInt() ?: -1
+                    result.success(player.selectAudioTrack(index))
+                }
+            }
             "pickVideo" -> pickVideo(result)
             "listVideos" -> {
                 val host = activity
@@ -184,6 +204,50 @@ class YingboxCorePlugin :
                 } else {
                     YbMediaStore.releaseTree(host, uri)
                     result.success(true)
+                }
+            }
+            "listSubtitles" -> {
+                val host = activity
+                val videoUri = call.stringArg("uri")
+                if (host == null || videoUri.isNullOrBlank()) {
+                    result.error("bad_args", "缺少视频地址", null)
+                } else {
+                    result.success(
+                        YbSubtitles.findFor(host, Uri.parse(videoUri)).map {
+                            mapOf(
+                                "uri" to it.uri,
+                                "name" to it.name,
+                                "label" to it.label,
+                            )
+                        }
+                    )
+                }
+            }
+            "pickSubtitle" -> pickSubtitle(result)
+            "readSubtitle" -> {
+                val host = activity
+                val subUri = call.stringArg("uri")
+                if (host == null || subUri.isNullOrBlank()) {
+                    result.error("bad_args", "缺少字幕地址", null)
+                } else {
+                    // 字幕可能几 MB，读盘与解码放到后台线程
+                    Thread {
+                        val decoded = runCatching {
+                            YbSubtitles.readText(host, Uri.parse(subUri))
+                        }.getOrNull()
+                        mainHandler.post {
+                            if (decoded == null) {
+                                result.error("failed", "字幕文件读取失败", null)
+                            } else {
+                                result.success(
+                                    mapOf(
+                                        "text" to decoded.first,
+                                        "charset" to decoded.second,
+                                    )
+                                )
+                            }
+                        }
+                    }.start()
                 }
             }
             "deletePath" -> {
@@ -433,6 +497,34 @@ class YingboxCorePlugin :
     private fun playerOf(call: MethodCall): YbPlayerHandle? =
         call.longArg("playerId")?.let(players::get)
 
+    private fun pickSubtitle(result: Result) {
+        val host = activity
+        if (host == null) {
+            result.error("no_activity", "缺少 Activity", null)
+            return
+        }
+        if (pendingSubtitleResult != null) {
+            result.error("busy", "选择器已在打开中", null)
+            return
+        }
+        pendingSubtitleResult = result
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            // 各家文件管理对 .srt 的 mime 报得不一致，直接放开类型
+            type = "*/*"
+            addFlags(
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION,
+            )
+        }
+        try {
+            host.startActivityForResult(intent, REQUEST_PICK_SUBTITLE)
+        } catch (e: Exception) {
+            pendingSubtitleResult = null
+            result.error("failed", e.message ?: "无法打开文件选择器", null)
+        }
+    }
+
     private fun pickVideo(result: Result) {
         val target = activity
         if (target == null) {
@@ -482,6 +574,31 @@ class YingboxCorePlugin :
                 } else {
                     result.success(YbMediaStore.describeTree(tree))
                 }
+                return true
+            }
+            REQUEST_PICK_SUBTITLE -> {
+                val result = pendingSubtitleResult ?: return true
+                pendingSubtitleResult = null
+                val host = activity
+                val picked = if (resultCode == Activity.RESULT_OK) data?.data else null
+                if (host == null || picked == null) {
+                    result.success(null)
+                    return true
+                }
+                runCatching {
+                    host.contentResolver.takePersistableUriPermission(
+                        picked,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                    )
+                }
+                val name = displayName(host, picked) ?: "字幕"
+                result.success(
+                    mapOf(
+                        "uri" to picked.toString(),
+                        "name" to name,
+                        "label" to "手动：$name",
+                    )
+                )
                 return true
             }
             REQUEST_EDIT_CONSENT -> {
@@ -542,7 +659,17 @@ class YingboxCorePlugin :
         pendingEdit = null
         pendingManageResult?.error("detached", "Activity 已分离", null)
         pendingManageResult = null
+        pendingSubtitleResult?.error("detached", "Activity 已分离", null)
+        pendingSubtitleResult = null
     }
+
+    /** SAF 选中的文件未必带 DISPLAY_NAME，取不到就退化成默认名 */
+    private fun displayName(host: Activity, uri: Uri): String? = runCatching {
+        host.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+            val index = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+            if (index >= 0 && cursor.moveToFirst()) cursor.getString(index) else null
+        }
+    }.getOrNull()
 
     private fun MethodCall.longArg(name: String): Long? = (argument<Number>(name))?.toLong()
 
@@ -556,6 +683,7 @@ class YingboxCorePlugin :
         const val REQUEST_WRITE_STORAGE = 0x7B03
         const val REQUEST_EDIT_CONSENT = 0x7B04
         const val REQUEST_PICK_FOLDER = 0x7B05
+        const val REQUEST_PICK_SUBTITLE = 0x7B06
         const val KIND_RENAME = "rename"
         const val KIND_DELETE = "delete"
     }

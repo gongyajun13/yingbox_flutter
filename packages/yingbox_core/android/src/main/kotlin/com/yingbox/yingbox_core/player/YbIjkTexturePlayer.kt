@@ -200,6 +200,11 @@ internal class YbIjkTexturePlayer(
         Log.i("YbIjk", "setSpeed -> $s")
     }
 
+    /** ijk 只能靠重建时传 aid 选轨，运行中切不了，这里如实回报空列表 */
+    override fun audioTracks(): List<Map<String, Any?>> = emptyList()
+
+    override fun selectAudioTrack(index: Int): Boolean = false
+
     override fun release() {
         if (released) return
         released = true
