@@ -9,6 +9,7 @@ import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.media.AudioManager
 import android.provider.Settings
+import android.view.WindowManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -27,6 +28,23 @@ class MainActivity : FlutterActivity() {
                         val lp = window.attributes
                         lp.screenBrightness = v.coerceIn(0.02f, 1f)
                         window.attributes = lp
+                        result.success(null)
+                    }
+                    // 离开播放页时清掉手势期覆盖的窗口亮度，回到系统亮度
+                    "resetBrightness" -> {
+                        val lp = window.attributes
+                        lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                        window.attributes = lp
+                        result.success(null)
+                    }
+                    // 播放页常亮：FLAG_KEEP_SCREEN_ON 只作用于本 Activity，退出即失效
+                    "keepScreenOn" -> {
+                        val on = call.arguments as? Boolean ?: false
+                        if (on) {
+                            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        } else {
+                            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        }
                         result.success(null)
                     }
                     "rotation" -> result.success(

@@ -1,11 +1,12 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:math' show cos, pi, sin;
+import 'dart:math' show Random, cos, pi, sin;
 import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:yingbox_core/yingbox_core.dart';
 
 import '../../../app/providers.dart';
@@ -14,6 +15,22 @@ import '../../../core/system/yb_device_control.dart';
 import '../../../core/theme/yb_theme.dart';
 import '../../../data/repo/progress_repository.dart';
 import '../../home/data/demo_feed.dart';
+import '../../library/data/video_item.dart' show formatClock;
+import '../../library/state/library_providers.dart';
+
+/// 工具面板页签：选集 / 播放（顺序+连播）/ 定时
+enum _PanelTab { episodes, playback, sleep }
+
+/// 播放顺序，与原生 YbPlaybackMode 一致
+enum _PlaybackMode {
+  sequential('顺序'),
+  loop('循环'),
+  shuffle('随机');
+
+  const _PlaybackMode(this.label);
+
+  final String label;
+}
 
 /// 播放页动效原型：封面共享元素落地 + Ken Burns 假画面 + 玻璃控制层
 /// 自动下沉 + 视频内缩 + 拖动气泡 + 长按倍速波纹。
@@ -42,9 +59,9 @@ class PlayerPage extends ConsumerStatefulWidget {
 }
 
 class _PlayerPageState extends ConsumerState<PlayerPage>
-    with TickerProviderStateMixin {
+    with TickerProviderStateMixin, WidgetsBindingObserver {
   /// 没有 uri 的演示条目走模拟进度，保持首页概念稿能动；媒体库的真实文件一律走内核。
-  bool get _demo => widget.uri == null || widget.uri!.isEmpty;
+  bool get _demo => _uri == null || _uri!.isEmpty;
 
   late final Duration _demoDuration =
       _parseDuration(widget.durationText) ??
@@ -116,6 +133,39 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   /// 倍速气泡：锚在倍速按钮上，宽度与按钮一致
   static const double _speedPopW = 50;
   static const double _speedPopH = 162;
+  /// 上次选中的倍速：跨播放页、跨启动沿用（同原生 YbPlaybackProgress）
+  static const String _speedKey = 'yb.playbackSpeed';
+  static const String _autoNextKey = 'yb.autoNext';
+  static const String _modeKey = 'yb.playbackMode';
+  static const String _sleepMinutesKey = 'yb.sleepMinutes';
+  static const String _sleepDeadlineKey = 'yb.sleepDeadline';
+
+  // ---- 当前媒体：连播切集原地替换，不重进页面 ----
+  String? _uri;
+  String? _title;
+  String? _cover;
+  String? _videoId;
+
+  // ---- 选集：同文件夹的视频与当前下标 ----
+  List<YbLocalVideo> _queue = const [];
+  int _queueIndex = -1;
+
+  // ---- 连播与播放顺序 ----
+  bool _autoNext = true;
+  _PlaybackMode _mode = _PlaybackMode.sequential;
+
+  // ---- 定时关闭：0=关闭 -1=片尾 >0=分钟 ----
+  int _sleepMinutes = 0;
+  DateTime? _sleepDeadline;
+  int _sleepRemaining = 0;
+  Timer? _sleepTimer;
+
+  // ---- 工具面板：null=收起 ----
+  _PanelTab? _panelTab;
+
+  /// 连播切集时的「即将播放」提示
+  String? _nextHint;
+  Timer? _hintTimer;
   /// 倍速档位随内核能力变化：ijk 软解上限 4×，Media3 硬解上限 8×
   List<double> get _speeds => _engine == YbEngine.ijk
       ? const [0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4]
@@ -147,7 +197,21 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     YbOrientation.lockPortrait();
+    _uri = widget.uri;
+    _title = widget.title;
+    _cover = widget.cover;
+    _videoId = widget.videoId;
+    final prefs = ref.read(preferencesProvider);
+    _speed = prefs.getDouble(_speedKey) ?? 1;
+    _autoNext = prefs.getBool(_autoNextKey) ?? true;
+    _mode = _PlaybackMode.values.firstWhere(
+      (m) => m.name == prefs.getString(_modeKey),
+      orElse: () => _PlaybackMode.sequential,
+    );
+    _restoreSleep(prefs);
+    if (!_demo) _loadQueue();
     if (_demo) {
       _duration = _demoDuration;
       _position = _duration * widget.progress.clamp(0.0, 1.0);
@@ -155,6 +219,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       _stageSettled = true;
       _startDemoTicker();
     } else {
+      // 看片不熄屏；退出播放页在 dispose 里撤销
+      YbDeviceControl.keepScreenOn(true);
       _buffering = true;
       _repo = ref.read(progressRepositoryProvider);
       _bindPlayer();
@@ -167,8 +233,241 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     _loadDeviceLevels();
   }
 
-  Future<void> _loadDeviceLevels() async {
-    final b = await YbDeviceControl.brightness();
+  /// 退后台 / 锁屏：先暂停再落一次进度，避免后台空转掉电与进度丢失。
+  /// 目前还没有 PiP 和后台播放服务，所以一律暂停（同原生 ON_STOP 分支）。
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (_demo) return;
+    if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
+      _player?.pause();
+      _saveProgress();
+    }
+  }
+
+  // ---------------- 选集 / 连播 ----------------
+
+  /// 同文件夹其它视频做播放队列，顺序沿用媒体库当前的排序口径。
+  void _loadQueue() {
+    final data = ref.read(libraryControllerProvider).value;
+    final id = _videoId;
+    if (data == null || id == null) return;
+    YbLocalVideo? current;
+    for (final v in data.videos) {
+      if (v.id == id) {
+        current = v;
+        break;
+      }
+    }
+    if (current == null) return;
+    final list = data.videos.where((v) => v.folder == current!.folder).toList();
+    switch (ref.read(libraryQueryProvider).sort) {
+      case LibrarySort.recent:
+        list.sort((a, b) => b.dateModifiedMs.compareTo(a.dateModifiedMs));
+      case LibrarySort.name:
+        list.sort(
+          (a, b) => a.title.toLowerCase().compareTo(b.title.toLowerCase()),
+        );
+      case LibrarySort.duration:
+        list.sort((a, b) => b.durationMs.compareTo(a.durationMs));
+    }
+    _queue = list;
+    _queueIndex = list.indexWhere((v) => v.id == id);
+  }
+
+  /// 连播/选集换集：内核与状态原地重置，页面不重建，避免重走入场动画。
+  Future<void> _switchTo(YbLocalVideo v) async {
+    if (v.uri == _uri) {
+      _setPanel(null);
+      return;
+    }
+    _saveProgress();
+    final old = _player;
+    _player = null;
+    _events?.cancel();
+    _events = null;
+    setState(() {
+      _uri = v.uri;
+      _title = v.title;
+      _videoId = v.id;
+      _cover = null;
+      _queueIndex = _queue.indexWhere((e) => e.id == v.id);
+      _error = null;
+      _ready = false;
+      _buffering = true;
+      _ended = false;
+      _position = Duration.zero;
+      _duration = Duration.zero;
+      _buffered = Duration.zero;
+      _rotation = 0;
+      _videoAspect = 16 / 9;
+      _videoW = 0;
+      _videoH = 0;
+      _orientationDecided = false;
+      _resumeMs = null;
+      _panelTab = null;
+    });
+    await old?.dispose();
+    if (!mounted) return;
+    _kb.repeat(reverse: true);
+    await _bindPlayer();
+    _loadCover(v.id);
+  }
+
+  Future<void> _loadCover(String id) async {
+    final path = await YbMedia.thumbnail(id);
+    if (!mounted || _videoId != id || path == null) return;
+    setState(() => _cover = path);
+  }
+
+  /// 播完一集之后：片尾定时优先，其次按连播开关与播放顺序决定下一集。
+  void _onEnded() {
+    if (_sleepMinutes == -1) {
+      _setSleep(0);
+      return;
+    }
+    if (!_autoNext) return;
+    _advance();
+  }
+
+  void _advance() {
+    if (_queue.length < 2 || _queueIndex < 0) return;
+    final int next;
+    switch (_mode) {
+      case _PlaybackMode.sequential:
+        if (_queueIndex >= _queue.length - 1) return;
+        next = _queueIndex + 1;
+      case _PlaybackMode.loop:
+        next = (_queueIndex + 1) % _queue.length;
+      case _PlaybackMode.shuffle:
+        final pool = [
+          for (var i = 0; i < _queue.length; i++)
+            if (i != _queueIndex) i,
+        ];
+        next = pool[Random().nextInt(pool.length)];
+    }
+    final item = _queue[next];
+    _showNextHint(item.title);
+    _switchTo(item);
+  }
+
+  void _showNextHint(String title) {
+    _hintTimer?.cancel();
+    setState(() => _nextHint = '即将播放：$title');
+    _hintTimer = Timer(const Duration(seconds: 3), () {
+      if (mounted) setState(() => _nextHint = null);
+    });
+  }
+
+  // ---------------- 定时关闭 ----------------
+
+  void _restoreSleep(SharedPreferences prefs) {
+    final minutes = prefs.getInt(_sleepMinutesKey) ?? 0;
+    if (minutes > 0) {
+      final deadline = prefs.getInt(_sleepDeadlineKey) ?? 0;
+      final at = DateTime.fromMillisecondsSinceEpoch(deadline);
+      if (deadline > 0 && at.isAfter(DateTime.now())) {
+        _sleepMinutes = minutes;
+        _sleepDeadline = at;
+        _sleepRemaining = at.difference(DateTime.now()).inSeconds;
+        _startSleepTicker();
+        return;
+      }
+      prefs.remove(_sleepMinutesKey);
+      prefs.remove(_sleepDeadlineKey);
+      _sleepMinutes = 0;
+      return;
+    }
+    _sleepMinutes = minutes == -1 ? -1 : 0;
+  }
+
+  /// 0=关闭 -1=片尾 >0=分钟
+  void _setSleep(int minutes) {
+    final prefs = ref.read(preferencesProvider);
+    _sleepTimer?.cancel();
+    _sleepTimer = null;
+    if (minutes > 0) {
+      final at = DateTime.now().add(Duration(minutes: minutes));
+      _sleepMinutes = minutes;
+      _sleepDeadline = at;
+      _sleepRemaining = minutes * 60;
+      prefs.setInt(_sleepMinutesKey, minutes);
+      prefs.setInt(_sleepDeadlineKey, at.millisecondsSinceEpoch);
+      _startSleepTicker();
+    } else {
+      _sleepMinutes = minutes;
+      _sleepDeadline = null;
+      _sleepRemaining = 0;
+      prefs.setInt(_sleepMinutesKey, minutes);
+      prefs.remove(_sleepDeadlineKey);
+    }
+    if (mounted) setState(() {});
+  }
+
+  void _startSleepTicker() {
+    _sleepTimer?.cancel();
+    _sleepTimer = Timer.periodic(const Duration(seconds: 1), (t) {
+      final deadline = _sleepDeadline;
+      if (deadline == null) {
+        t.cancel();
+        return;
+      }
+      final left = deadline.difference(DateTime.now()).inSeconds;
+      if (!mounted) return;
+      if (left <= 0) {
+        t.cancel();
+        _sleepTimer = null;
+        // 到点先暂停；开关归位成「关闭」，避免下次进页面又立刻暂停
+        if (_player != null) {
+          _player!.pause();
+        } else {
+          _playing = false; // 概念稿没有内核，直接停模拟进度
+        }
+        _setSleep(0);
+        _setControls(true);
+        return;
+      }
+      if (left != _sleepRemaining) setState(() => _sleepRemaining = left);
+    });
+  }
+
+  /// 底栏徽标：分钟档显示剩余倒计时，片尾档显示「片尾」
+  String _sleepLabel() {
+    if (_sleepDeadline != null) {
+      final s = _sleepRemaining;
+      final mm = (s ~/ 60).toString().padLeft(2, '0');
+      final ss = (s % 60).toString().padLeft(2, '0');
+      return '$mm:$ss';
+    }
+    return _sleepMinutes == -1 ? '片尾' : '';
+  }
+
+  // ---------------- 工具面板 ----------------
+
+  void _setPanel(_PanelTab? tab) {
+    _hideTimer?.cancel();
+    setState(() {
+      _panelTab = tab;
+      _controlsVisible = true;
+    });
+    if (tab == null) _scheduleHide();
+  }
+
+  void _toggleTools() {
+    if (_panelTab != null) {
+      _setPanel(null);
+      return;
+    }
+    _closeSpeedPop();
+    _setPanel(_PanelTab.episodes);
+  }
+
+  void _selectMode(_PlaybackMode mode) {
+    if (mode == _mode) return;
+    setState(() => _mode = mode);
+    ref.read(preferencesProvider).setString(_modeKey, mode.name);
+  }
+
+  Future<void> _loadDeviceLevels() async {    final b = await YbDeviceControl.brightness();
     final v = await YbDeviceControl.volume();
     if (!mounted) return;
     setState(() {
@@ -221,16 +520,22 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _hudTimer?.cancel();
     _speedEntry?.remove();
     _speedEntry = null;
     _ticker?.cancel();
     _saveTimer?.cancel();
     _hideTimer?.cancel();
+    _sleepTimer?.cancel();
+    _hintTimer?.cancel();
     if (!_demo) {
       _saveProgress();
       _events?.cancel();
       _player?.dispose();
+      // 恢复系统级状态：常亮标记与手势期覆盖的窗口亮度
+      YbDeviceControl.keepScreenOn(false);
+      YbDeviceControl.resetBrightness();
     }
     _kb.dispose();
     _pulse.dispose();
@@ -260,7 +565,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   // ---------------- 内核 ----------------
 
   Future<void> _bindPlayer() async {
-    final uri = widget.uri!;
+    final uri = _uri!;
     final repo = _repo;
     var resume = 0;
     if (repo != null) {
@@ -276,7 +581,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
 
     try {
       final engine =
-          ybNeedsIjk(uri, displayName: widget.title) ? YbEngine.ijk : YbEngine.exo;
+          ybNeedsIjk(uri, displayName: _title) ? YbEngine.ijk : YbEngine.exo;
       _engine = engine;
       // 档位随内核变化：超出当前内核上限的倍速回落到就近档
       if (!_speeds.contains(_speed)) {
@@ -319,6 +624,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
             _hideTimer?.cancel();
           }
         });
+        if (state == 'ended') _onEnded();
         if (state == 'ready') {
           _kb.stop();
           // 开播 / 切集就绪后沿用页面倍速，保证底栏显示与实际一致
@@ -388,12 +694,21 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         : '${v.toStringAsFixed(2)}×';
   }
 
+  /// 选档即生效并落盘：下次进播放页、连播切集都沿用这个档位
+  void _applySpeed(double v) {
+    setState(() => _speed = v);
+    _player?.setSpeed(v);
+    ref.read(preferencesProvider).setDouble(_speedKey, v);
+  }
+
   /// 倍速：在按钮上方弹出与按钮同宽的气泡，点档即选并收起
   void _toggleSpeedPop() {
     if (_speedEntry != null) {
       _closeSpeedPop();
       return;
     }
+    // 倍速气泡与工具面板互斥
+    if (_panelTab != null) _setPanel(null);
     _hideTimer?.cancel();
     _speedEntry = OverlayEntry(
       builder: (_) => Stack(
@@ -419,10 +734,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                 current: _speed,
                 onPick: (v) {
                   _closeSpeedPop();
-                  if (v != _speed) {
-                    setState(() => _speed = v);
-                    _player?.setSpeed(v);
-                  }
+                  if (v != _speed) _applySpeed(v);
                 },
               ),
             ),
@@ -473,7 +785,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
 
   void _saveProgress() {
     final repo = _repo;
-    final uri = widget.uri;
+    final uri = _uri;
     if (repo == null || uri == null || uri.isEmpty) return;
     if (_ended) {
       repo.remove(uri);
@@ -484,7 +796,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     }
     repo.save(
       uri: uri,
-      title: widget.title ?? '',
+      title: _title ?? '',
       positionMs: _position.inMilliseconds,
       durationMs: _duration.inMilliseconds,
     );
@@ -524,7 +836,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
 
   void _scheduleHide() {
     _hideTimer?.cancel();
-    if (!_playing || _dragging) return;
+    // 面板展开时控制栏不自动隐藏，否则面板会跟着一起消失
+    if (!_playing || _dragging || _panelTab != null) return;
     _hideTimer = Timer(const Duration(seconds: 5), () {
       if (!mounted) return;
       setState(() => _controlsVisible = false);
@@ -542,6 +855,11 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
 
   void _toggleControls() {
     if (_locked) return;
+    // 面板开着时单击画面先收面板，控制栏保持显示（同原生）
+    if (_panelTab != null) {
+      _setPanel(null);
+      return;
+    }
     _setControls(!_controlsVisible);
   }
 
@@ -695,8 +1013,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
             fit: StackFit.expand,
             children: [
               _PlayerStage(
-                cover: widget.cover,
-                videoId: widget.videoId,
+                cover: _cover,
+                videoId: _videoId,
                 kenBurns: _kb,
                 player: _player,
                 aspect: _videoAspect,
@@ -707,10 +1025,35 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                 error: _error,
                 onRetry: _retry,
               ),
+              // 暂停态中央播放箭头：纯展示，不拦手势（同原生）
+              IgnorePointer(
+                child: Center(
+                  child: AnimatedOpacity(
+                    opacity:
+                        _stageSettled &&
+                            _ready &&
+                            !_playing &&
+                            !_buffering &&
+                            _error == null
+                        ? 1
+                        : 0,
+                    duration: const Duration(milliseconds: 160),
+                    curve: YbMotion.curve,
+                    child: _Glyph(
+                      _GlyphKind.play,
+                      size: 38,
+                      weight: 1.3,
+                      color: YbColors.text.withValues(alpha: 0.42),
+                    ),
+                  ),
+                ),
+              ),
               Positioned.fill(
                 child: GestureDetector(
                   behavior: HitTestBehavior.opaque,
-                  onTap: _toggleControls,
+                  // 锁定时单击/双击都不响应，只留顶部解锁胶囊
+                  onTap: _locked ? null : _toggleControls,
+                  onDoubleTap: _locked ? null : _togglePlay,
                   onLongPressStart: (_) {
                     if (_locked) return;
                     HapticFeedback.mediumImpact();
@@ -898,7 +1241,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                                   children: [
                                     Flexible(
                                       child: Text(
-                                        widget.title ?? '未命名',
+                                        _title ?? '未命名',
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis,
                                         style: YbText.body.copyWith(
@@ -920,7 +1263,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
                                     Text(
-                                      widget.title ?? '未命名',
+                                      _title ?? '未命名',
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: YbText.body.copyWith(
@@ -1083,6 +1426,30 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                                   ),
                                 ),
                               ),
+                              const SizedBox(width: 2),
+                              _GlyphButton(
+                                glyph: _GlyphKind.tools,
+                                size: landscape ? 19 : 20,
+                                box: landscape ? 34 : 36,
+                                color: _panelTab != null
+                                    ? YbColors.accent.withValues(alpha: 0.95)
+                                    : _sleepMinutes != 0
+                                    ? YbColors.accent.withValues(alpha: 0.7)
+                                    : null,
+                                onTap: _toggleTools,
+                              ),
+                              if (_sleepMinutes != 0) ...[
+                                const SizedBox(width: 2),
+                                Text(
+                                  _sleepLabel(),
+                                  style: YbText.timecode.copyWith(
+                                    fontSize: 10,
+                                    color: YbColors.accent.withValues(
+                                      alpha: 0.78,
+                                    ),
+                                  ),
+                                ),
+                              ],
                               if (_videoLandscape) ...[
                                 SizedBox(width: landscape ? 8 : 6),
                                 _GlyphButton(
@@ -1093,6 +1460,75 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                                 ),
                               ],
                             ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+
+              // 工具面板：选集 / 播放顺序与连播 / 定时关闭
+              if (_panelTab != null && _controlsVisible)
+                Positioned(
+                  left: landscape ? 30 : 18,
+                  right: landscape ? 30 : 18,
+                  bottom: padding.bottom + (landscape ? 52 : 56),
+                  child: Center(
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxWidth: landscape ? 980 : 760,
+                      ),
+                      child: _ToolsPanel(
+                        tab: _panelTab!,
+                        queue: _queue,
+                        currentIndex: _queueIndex,
+                        mode: _mode,
+                        autoNext: _autoNext,
+                        sleepMinutes: _sleepMinutes,
+                        sleepRemaining: _sleepRemaining,
+                        onTab: (t) => setState(() => _panelTab = t),
+                        onPickEpisode: (i) => _switchTo(_queue[i]),
+                        onMode: _selectMode,
+                        onAutoNext: (v) => setState(() {
+                          _autoNext = v;
+                          ref
+                              .read(preferencesProvider)
+                              .setBool(_autoNextKey, v);
+                        }),
+                        onSleep: _setSleep,
+                      ),
+                    ),
+                  ),
+                ),
+
+              // 连播切集提示
+              if (_nextHint != null)
+                IgnorePointer(
+                  child: Align(
+                    alignment: Alignment.topCenter,
+                    child: SafeArea(
+                      bottom: false,
+                      child: Padding(
+                        padding: const EdgeInsets.only(top: 46),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 7,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Colors.black.withValues(alpha: 0.42),
+                            borderRadius: BorderRadius.circular(YbRadius.pill),
+                            border: Border.all(
+                              color: YbColors.accent.withValues(alpha: 0.22),
+                              width: 0.8,
+                            ),
+                          ),
+                          child: Text(
+                            _nextHint!,
+                            style: YbText.caption.copyWith(
+                              fontSize: 11.5,
+                              color: YbColors.text.withValues(alpha: 0.82),
+                            ),
                           ),
                         ),
                       ),
@@ -1658,6 +2094,7 @@ enum _GlyphKind {
   speed,
   rewind,
   lock,
+  tools,
 }
 
 class _Glyph extends StatelessWidget {
@@ -1767,8 +2204,18 @@ class _GlyphPainter extends CustomPainter {
       _arrow(canvas, center, r, -0.22 * pi, -1, 3.8, 2.4);
       canvas.restore();
       _mark(canvas, '10', const Offset(12.2, 12.9), 9.4);
-    } else if (kind == _GlyphKind.subtitle) {
-      canvas.drawPath(
+    } else if (kind == _GlyphKind.tools) {
+      // 三条滑杆：选集 / 播放 / 定时共用这一枚入口
+      const rows = [(7.0, 9.4), (12.0, 15.2), (17.0, 11.4)];
+      for (final row in rows) {
+        canvas.drawLine(
+          Offset(4.4, row.$1),
+          Offset(19.6, row.$1),
+          _stroke..strokeWidth = weight * 0.85,
+        );
+        canvas.drawCircle(Offset(row.$2, row.$1), 1.9, _fill);
+      }
+    } else if (kind == _GlyphKind.subtitle) {      canvas.drawPath(
         _chamfer(const Rect.fromLTWH(3.0, 5.8, 18.0, 12.4), 2.2),
         _stroke,
       );
@@ -2119,6 +2566,316 @@ class _SpeedPopState extends State<_SpeedPop> {
                   ),
               ],
             ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 播放工具面板：选集 / 播放顺序与连播 / 定时关闭。
+/// 与倍速气泡同一套材质（模糊 + 半透明 + 细边框），贴在底栏上方。
+class _ToolsPanel extends StatelessWidget {
+  const _ToolsPanel({
+    required this.tab,
+    required this.queue,
+    required this.currentIndex,
+    required this.mode,
+    required this.autoNext,
+    required this.sleepMinutes,
+    required this.sleepRemaining,
+    required this.onTab,
+    required this.onPickEpisode,
+    required this.onMode,
+    required this.onAutoNext,
+    required this.onSleep,
+  });
+
+  final _PanelTab tab;
+  final List<YbLocalVideo> queue;
+  final int currentIndex;
+  final _PlaybackMode mode;
+  final bool autoNext;
+  final int sleepMinutes;
+  final int sleepRemaining;
+  final ValueChanged<_PanelTab> onTab;
+  final ValueChanged<int> onPickEpisode;
+  final ValueChanged<_PlaybackMode> onMode;
+  final ValueChanged<bool> onAutoNext;
+  final ValueChanged<int> onSleep;
+
+  @override
+  Widget build(BuildContext context) {
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(12),
+      child: BackdropFilter(
+        filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+        child: Container(
+          padding: const EdgeInsets.fromLTRB(6, 6, 6, 8),
+          decoration: BoxDecoration(
+            color: YbColors.surfaceAlt.withValues(alpha: 0.72),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: YbColors.text.withValues(alpha: 0.07)),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                children: [
+                  _tab(_PanelTab.episodes, '选集'),
+                  _tab(_PanelTab.playback, '播放'),
+                  _tab(_PanelTab.sleep, '定时'),
+                ],
+              ),
+              const SizedBox(height: 5),
+              switch (tab) {
+                _PanelTab.episodes => SizedBox(
+                  height: 156,
+                  child: queue.length < 2
+                      ? Center(
+                          child: Text(
+                            '当前文件夹没有其它选集',
+                            style: YbText.caption.copyWith(
+                              fontSize: 11.5,
+                              color: YbColors.text.withValues(alpha: 0.42),
+                            ),
+                          ),
+                        )
+                      : ListView.builder(
+                          padding: EdgeInsets.zero,
+                          itemCount: queue.length,
+                          itemBuilder: (_, i) => _episodeRow(i),
+                        ),
+                ),
+                _PanelTab.playback => Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 2),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      _section('模式', [
+                        for (final m in _PlaybackMode.values)
+                          _ToolChip(
+                            label: m.label,
+                            selected: mode == m,
+                            onTap: () => onMode(m),
+                          ),
+                      ]),
+                      _section('连播', [
+                        _ToolChip(
+                          label: '开',
+                          selected: autoNext,
+                          onTap: () => onAutoNext(true),
+                        ),
+                        _ToolChip(
+                          label: '关',
+                          selected: !autoNext,
+                          onTap: () => onAutoNext(false),
+                        ),
+                      ]),
+                    ],
+                  ),
+                ),
+                _PanelTab.sleep => Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 2),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      _section('时长', [
+                        _ToolChip(
+                          label: '关闭',
+                          selected: sleepMinutes == 0,
+                          onTap: () => onSleep(0),
+                        ),
+                        for (final m in const [15, 30, 60])
+                          _ToolChip(
+                            label: '$m 分钟',
+                            selected: sleepMinutes == m,
+                            onTap: () => onSleep(m),
+                          ),
+                        _ToolChip(
+                          label: '片尾',
+                          selected: sleepMinutes == -1,
+                          onTap: () => onSleep(-1),
+                        ),
+                      ]),
+                      if (sleepMinutes > 0)
+                        _section('剩余', [
+                          Text(
+                            _clock(sleepRemaining),
+                            style: YbText.timecode.copyWith(
+                              fontSize: 12,
+                              color: YbColors.accent.withValues(alpha: 0.9),
+                            ),
+                          ),
+                        ]),
+                    ],
+                  ),
+                ),
+              },
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  static String _clock(int seconds) {
+    final s = seconds < 0 ? 0 : seconds;
+    return '${(s ~/ 60).toString().padLeft(2, '0')}:'
+        '${(s % 60).toString().padLeft(2, '0')}';
+  }
+
+  Widget _tab(_PanelTab value, String label) {
+    final selected = tab == value;
+    return Expanded(
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: () => onTab(value),
+        child: Container(
+          height: 30,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: selected
+                ? YbColors.accent.withValues(alpha: 0.14)
+                : Colors.transparent,
+            borderRadius: BorderRadius.circular(7),
+          ),
+          child: Text(
+            label,
+            style: YbText.caption.copyWith(
+              fontSize: 12,
+              fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+              color: selected
+                  ? YbColors.accent
+                  : YbColors.text.withValues(alpha: 0.6),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _episodeRow(int i) {
+    final v = queue[i];
+    final active = i == currentIndex;
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () => onPickEpisode(i),
+      child: Container(
+        height: 34,
+        margin: const EdgeInsets.symmetric(horizontal: 2, vertical: 1),
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        decoration: BoxDecoration(
+          color: active
+              ? YbColors.accent.withValues(alpha: 0.14)
+              : Colors.transparent,
+          borderRadius: BorderRadius.circular(7),
+        ),
+        child: Row(
+          children: [
+            SizedBox(
+              width: 22,
+              child: Text(
+                '${i + 1}',
+                style: YbText.timecode.copyWith(
+                  fontSize: 10.5,
+                  color: active
+                      ? YbColors.accent
+                      : YbColors.text.withValues(alpha: 0.42),
+                ),
+              ),
+            ),
+            Expanded(
+              child: Text(
+                v.title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: YbText.caption.copyWith(
+                  fontSize: 12,
+                  color: active
+                      ? YbColors.accent
+                      : YbColors.text.withValues(alpha: 0.78),
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Text(
+              formatClock(v.durationMs),
+              style: YbText.timecode.copyWith(
+                fontSize: 10.5,
+                color: YbColors.text.withValues(alpha: 0.42),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _section(String label, List<Widget> children) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          SizedBox(
+            width: 40,
+            child: Text(
+              label,
+              style: YbText.caption.copyWith(
+                fontSize: 11,
+                color: YbColors.text.withValues(alpha: 0.42),
+              ),
+            ),
+          ),
+          Expanded(
+            child: Wrap(spacing: 6, runSpacing: 6, children: children),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 工具面板里的选项胶囊
+class _ToolChip extends StatelessWidget {
+  const _ToolChip({
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+        decoration: BoxDecoration(
+          color: selected
+              ? YbColors.accent.withValues(alpha: 0.16)
+              : YbColors.text.withValues(alpha: 0.05),
+          borderRadius: BorderRadius.circular(YbRadius.pill),
+          border: Border.all(
+            color: selected
+                ? YbColors.accent.withValues(alpha: 0.45)
+                : YbColors.text.withValues(alpha: 0.08),
+            width: 0.8,
+          ),
+        ),
+        child: Text(
+          label,
+          style: YbText.caption.copyWith(
+            fontSize: 11.5,
+            fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+            color: selected
+                ? YbColors.accent
+                : YbColors.text.withValues(alpha: 0.7),
           ),
         ),
       ),
