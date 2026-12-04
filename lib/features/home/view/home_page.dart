@@ -1,16 +1,21 @@
+import 'dart:io' show File;
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:yingbox_core/yingbox_core.dart';
 
 import '../../../app/router.dart';
 import '../../../core/theme/yb_theme.dart';
+import '../../../data/repo/progress_repository.dart' show PlayProgress;
+import '../../library/data/video_item.dart' show formatClock;
 import '../../library/state/library_providers.dart';
-import '../data/demo_feed.dart';
+import '../state/home_feed.dart';
 
 /// 首页动效原型：滚动视差 + 光晕衰减 + 逐个入场 + 封面共享元素。
+/// 数据源：MediaStore 真实视频 + 续播表（home_feed.dart）。
 class HomePage extends ConsumerStatefulWidget {
   const HomePage({super.key});
 
@@ -39,17 +44,18 @@ class _HomePageState extends ConsumerState<HomePage>
     super.dispose();
   }
 
-  void _open(DemoVideo video) {
+  void _open(YbLocalVideo video, {PlayProgress? progress}) {
     HapticFeedback.lightImpact();
     context.push(
       Uri(
         path: YbRoutes.player,
         queryParameters: {
+          'uri': video.uri,
           'id': video.id,
           'title': video.title,
-          'cover': video.cover,
-          'progress': video.progress.toStringAsFixed(3),
-          'duration': ?video.durationText,
+          if (video.durationMs > 0) 'duration': formatClock(video.durationMs),
+          if (progress != null && progress.ratio > 0)
+            'progress': progress.ratio.toStringAsFixed(3),
         },
       ).toString(),
     );
@@ -58,6 +64,7 @@ class _HomePageState extends ConsumerState<HomePage>
   @override
   Widget build(BuildContext context) {
     final yb = context.yb;
+    final feedAsync = ref.watch(homeFeedProvider);
     // 顶栏随滚动轻微上移并淡出，让画面先让位给内容
     final headT = (_scroll / 220).clamp(0.0, 1.0);
 
@@ -133,11 +140,7 @@ class _HomePageState extends ConsumerState<HomePage>
                         start: 0.12,
                         end: 0.72,
                         offset: 18,
-                        child: _ContinueCard(
-                          video: demoContinue,
-                          scrollT: (_scroll / 320).clamp(0.0, 1.0),
-                          onTap: () => _open(demoContinue),
-                        ),
+                        child: _buildContinue(feedAsync),
                       ),
                     ),
                   ),
@@ -170,53 +173,35 @@ class _HomePageState extends ConsumerState<HomePage>
                       animation: _entry,
                       start: 0.2,
                       end: 0.7,
-                      child: Padding(
-                        padding: const EdgeInsets.fromLTRB(
-                          YbSpace.x6,
-                          YbSpace.x2,
-                          YbSpace.x6,
-                          YbSpace.x3,
-                        ),
-                        child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.end,
-                          children: [
-                            Text('最近入库', style: yb.section),
-                            const SizedBox(width: YbSpace.x2),
-                            Text(
-                              '${demoGrid.length} 部 · 本地',
-                              style: yb.caption,
-                            ),
-                          ],
-                        ),
+                      child: feedAsync.when(
+                        data: (feed) =>
+                            feed.granted && feed.recentItems.isNotEmpty
+                            ? Padding(
+                                padding: const EdgeInsets.fromLTRB(
+                                  YbSpace.x6,
+                                  YbSpace.x2,
+                                  YbSpace.x6,
+                                  YbSpace.x3,
+                                ),
+                                child: Row(
+                                  crossAxisAlignment: CrossAxisAlignment.end,
+                                  children: [
+                                    Text('最近入库', style: yb.section),
+                                    const SizedBox(width: YbSpace.x2),
+                                    Text(
+                                      '${feed.recentItems.length} 部 · 本地',
+                                      style: yb.caption,
+                                    ),
+                                  ],
+                                ),
+                              )
+                            : const SizedBox.shrink(),
+                        loading: () => const SizedBox.shrink(),
+                        error: (_, _) => const SizedBox.shrink(),
                       ),
                     ),
                   ),
-                  SliverPadding(
-                    padding: const EdgeInsets.symmetric(horizontal: YbSpace.x6),
-                    sliver: SliverGrid(
-                      gridDelegate:
-                          const SliverGridDelegateWithFixedCrossAxisCount(
-                            crossAxisCount: 2,
-                            mainAxisSpacing: YbSpace.x6,
-                            crossAxisSpacing: YbSpace.x4,
-                            childAspectRatio: 0.62,
-                          ),
-                      delegate: SliverChildBuilderDelegate((context, i) {
-                        final video = demoGrid[i];
-                        final start = 0.28 + i * 0.02;
-                        return _Reveal(
-                          animation: _entry,
-                          start: start,
-                          end: math.min(start + 0.5, 1.0),
-                          offset: 22,
-                          child: _CoverTile(
-                            video: video,
-                            onTap: () => _open(video),
-                          ),
-                        );
-                      }, childCount: demoGrid.length),
-                    ),
-                  ),
+                  ..._buildRecentGrid(feedAsync),
                   const SliverToBoxAdapter(child: SizedBox(height: 120)),
                 ],
               ),
@@ -224,6 +209,72 @@ class _HomePageState extends ConsumerState<HomePage>
           ),
         ),
       ),
+    );
+  }
+
+  /// 继续观看卡：真实续播记录；无权限给引导，没有在看的隐藏。
+  Widget _buildContinue(AsyncValue<HomeFeed> feedAsync) {
+    return feedAsync.when(
+      loading: () => const _ContinueSkeleton(),
+      error: (_, _) => const SizedBox.shrink(),
+      data: (feed) {
+        if (!feed.granted) {
+          return _PermissionCard(
+            scrollT: (_scroll / 320).clamp(0.0, 1.0),
+            onRequest: () {
+              ref.read(homeFeedProvider.notifier).requestPermission();
+            },
+          );
+        }
+        final item = feed.continueItem;
+        if (item == null) return const SizedBox.shrink();
+        return _ContinueCard(
+          item: item,
+          scrollT: (_scroll / 320).clamp(0.0, 1.0),
+          onTap: () => _open(item.video, progress: item.progress),
+        );
+      },
+    );
+  }
+
+  /// 最近入库网格：loading 占位 / 空态文案 / 真实视频。
+  List<Widget> _buildRecentGrid(AsyncValue<HomeFeed> feedAsync) {
+    return feedAsync.when(
+      loading: () => const [_RecentLoadingGrid()],
+      error: (_, _) => const [],
+      data: (feed) {
+        if (!feed.granted || feed.recentItems.isEmpty) {
+          return const [];
+        }
+        return [
+          SliverPadding(
+            padding: const EdgeInsets.symmetric(horizontal: YbSpace.x6),
+            sliver: SliverGrid(
+              gridDelegate:
+                  const SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: 2,
+                    mainAxisSpacing: YbSpace.x6,
+                    crossAxisSpacing: YbSpace.x4,
+                    childAspectRatio: 0.62,
+                  ),
+              delegate: SliverChildBuilderDelegate((context, i) {
+                final item = feed.recentItems[i];
+                final start = 0.28 + i * 0.02;
+                return _Reveal(
+                  animation: _entry,
+                  start: start,
+                  end: math.min(start + 0.5, 1.0),
+                  offset: 22,
+                  child: _CoverTile(
+                    item: item,
+                    onTap: () => _open(item.video, progress: item.progress),
+                  ),
+                );
+              }, childCount: feed.recentItems.length),
+            ),
+          ),
+        ];
+      },
     );
   }
 }
@@ -258,18 +309,19 @@ class _Wordmark extends StatelessWidget {
 /// 继续观看：整卡随滚动缩到 0.96，封面视差上移，暖金光晕淡出。
 class _ContinueCard extends StatelessWidget {
   const _ContinueCard({
-    required this.video,
+    required this.item,
     required this.scrollT,
     required this.onTap,
   });
 
-  final DemoVideo video;
+  final HomeContinueItem item;
   final double scrollT;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
     final yb = context.yb;
+    final video = item.video;
     return Transform.scale(
       scale: 1 - 0.04 * scrollT,
       child: DecoratedBox(
@@ -294,12 +346,12 @@ class _ContinueCard extends StatelessWidget {
                 fit: StackFit.expand,
                 children: [
                   Hero(
-                    tag: video.heroTag,
+                    tag: 'yb-cover-${video.id}',
                     child: Transform.scale(
                       scale: 1.06,
                       child: Transform.translate(
                         offset: Offset(0, -6 * scrollT),
-                        child: Image.asset(video.cover, fit: BoxFit.cover),
+                        child: _VideoThumb(videoId: video.id),
                       ),
                     ),
                   ),
@@ -350,7 +402,7 @@ class _ContinueCard extends StatelessWidget {
                             ),
                             const SizedBox(width: YbSpace.x3),
                             Text(
-                              video.remainingText,
+                              item.remainingText,
                               style: YbText.caption.copyWith(
                                 color: YbColors.text.withValues(alpha: 0.7),
                               ),
@@ -359,13 +411,13 @@ class _ContinueCard extends StatelessWidget {
                         ),
                         const SizedBox(height: 6),
                         Text(
-                          video.meta,
+                          '${video.folder} · ${formatClock(video.durationMs)}',
                           style: YbText.caption.copyWith(
                             color: YbColors.text.withValues(alpha: 0.62),
                           ),
                         ),
                         const SizedBox(height: YbSpace.x3),
-                        _HairlineProgress(value: video.progress, onImage: true),
+                        _HairlineProgress(value: item.ratio, onImage: true),
                       ],
                     ),
                   ),
@@ -452,9 +504,9 @@ class _HairlineProgress extends StatelessWidget {
 }
 
 class _CoverTile extends StatefulWidget {
-  const _CoverTile({required this.video, required this.onTap});
+  const _CoverTile({required this.item, required this.onTap});
 
-  final DemoVideo video;
+  final HomeRecentItem item;
   final VoidCallback onTap;
 
   @override
@@ -466,7 +518,7 @@ class _CoverTileState extends State<_CoverTile> {
 
   @override
   Widget build(BuildContext context) {
-    final v = widget.video;
+    final v = widget.item;
     final yb = context.yb;
     return GestureDetector(
       onTapDown: (_) => setState(() => _down = true),
@@ -487,8 +539,8 @@ class _CoverTileState extends State<_CoverTile> {
                   fit: StackFit.expand,
                   children: [
                     Hero(
-                      tag: v.heroTag,
-                      child: Image.asset(v.cover, fit: BoxFit.cover),
+                      tag: 'yb-cover-${v.video.id}',
+                      child: _VideoThumb(videoId: v.video.id),
                     ),
                     DecoratedBox(
                       decoration: BoxDecoration(gradient: yb.coverFade),
@@ -497,16 +549,16 @@ class _CoverTileState extends State<_CoverTile> {
                 ),
               ),
             ),
-            if (v.progress > 0) ...[
+            if (v.ratio > 0) ...[
               const SizedBox(height: 7),
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 2),
-                child: _HairlineProgress(value: v.progress, dot: false),
+                child: _HairlineProgress(value: v.ratio, dot: false),
               ),
             ],
-            SizedBox(height: v.progress > 0 ? 6 : YbSpace.x2 + 2),
+            SizedBox(height: v.ratio > 0 ? 6 : YbSpace.x2 + 2),
             Text(
-              v.title,
+              v.video.title,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: yb.body.copyWith(
@@ -517,6 +569,147 @@ class _CoverTileState extends State<_CoverTile> {
             const SizedBox(height: 2),
             Text(v.meta, maxLines: 1, style: yb.caption),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+/// MediaStore 缩略图：YbMedia 内部带缓存，失败/未就绪回落占位。
+class _VideoThumb extends StatelessWidget {
+  const _VideoThumb({required this.videoId});
+
+  final String videoId;
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<String?>(
+      future: YbMedia.thumbnail(videoId),
+      builder: (context, snap) {
+        final path = snap.data;
+        if (path == null) return const _ThumbPlaceholder();
+        return Image.file(
+          File(path),
+          fit: BoxFit.cover,
+          cacheWidth: 480,
+          filterQuality: FilterQuality.low,
+          errorBuilder: (_, _, _) => const _ThumbPlaceholder(),
+        );
+      },
+    );
+  }
+}
+
+class _ThumbPlaceholder extends StatelessWidget {
+  const _ThumbPlaceholder();
+
+  @override
+  Widget build(BuildContext context) {
+    final yb = context.yb;
+    return DecoratedBox(
+      decoration: BoxDecoration(color: yb.surfaceAlt.withValues(alpha: 0.8)),
+      child: Center(
+        child: Icon(
+          Icons.movie_creation_outlined,
+          size: 26,
+          color: yb.text.withValues(alpha: 0.28),
+        ),
+      ),
+    );
+  }
+}
+
+/// 继续观看卡读取中的占位（保持 16:9 结构避免首页跳动）。
+class _ContinueSkeleton extends StatelessWidget {
+  const _ContinueSkeleton();
+
+  @override
+  Widget build(BuildContext context) {
+    final yb = context.yb;
+    return AspectRatio(
+      aspectRatio: 16 / 9,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: yb.surfaceAlt.withValues(alpha: 0.55),
+          borderRadius: BorderRadius.circular(YbRadius.card),
+        ),
+      ),
+    );
+  }
+}
+
+/// 未授予媒体库权限时的引导卡，压在继续观看卡的位置。
+class _PermissionCard extends StatelessWidget {
+  const _PermissionCard({required this.scrollT, required this.onRequest});
+
+  final double scrollT;
+  final VoidCallback onRequest;
+
+  @override
+  Widget build(BuildContext context) {
+    final yb = context.yb;
+    return Transform.scale(
+      scale: 1 - 0.04 * scrollT,
+      child: Container(
+        padding: const EdgeInsets.all(YbSpace.x5),
+        decoration: BoxDecoration(
+          color: yb.surfaceAlt.withValues(alpha: yb.isDark ? 0.65 : 0.85),
+          borderRadius: BorderRadius.circular(YbRadius.card),
+          border: Border.all(color: yb.line.withValues(alpha: 0.7), width: 0.7),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              Icons.video_library_outlined,
+              size: 26,
+              color: yb.text.withValues(alpha: 0.55),
+            ),
+            const SizedBox(height: YbSpace.x3),
+            Text('开启媒体库权限，展示你的视频', style: yb.body),
+            const SizedBox(height: 4),
+            Text(
+              '扫描结果仅保存在本机，用于继续观看与最近入库',
+              style: yb.caption,
+            ),
+            const SizedBox(height: YbSpace.x4),
+            FilledButton.icon(
+              onPressed: onRequest,
+              icon: const Icon(Icons.shield_outlined, size: 16),
+              label: const Text('去授权'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 最近入库读取中的灰色占位网格。
+class _RecentLoadingGrid extends StatelessWidget {
+  const _RecentLoadingGrid();
+
+  @override
+  Widget build(BuildContext context) {
+    final yb = context.yb;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: YbSpace.x6),
+      child: GridView.builder(
+        shrinkWrap: true,
+        physics: const NeverScrollableScrollPhysics(),
+        padding: EdgeInsets.zero,
+        gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+          crossAxisCount: 2,
+          mainAxisSpacing: YbSpace.x6,
+          crossAxisSpacing: YbSpace.x4,
+          childAspectRatio: 0.62,
+        ),
+        itemCount: 4,
+        itemBuilder: (context, _) => DecoratedBox(
+          decoration: BoxDecoration(
+            color: yb.surfaceAlt.withValues(alpha: 0.5),
+            borderRadius: BorderRadius.circular(YbRadius.tile),
+          ),
         ),
       ),
     );

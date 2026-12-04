@@ -16,9 +16,8 @@ import '../../../core/theme/yb_theme.dart';
 import '../../../data/repo/progress_repository.dart';
 import '../../downloads/state/download_providers.dart';
 import '../../downloads/view/download_queue_toast.dart';
-import '../../home/data/demo_feed.dart';
 import '../data/subtitle_parser.dart';
-import '../../library/data/video_item.dart' show formatClock;
+import '../../library/data/video_item.dart' show formatClock, formatTimecode;
 import '../../library/state/library_providers.dart';
 
 /// 工具面板页签：选集 / 字幕 / 音轨 / 播放（顺序+连播）/ 定时
@@ -87,7 +86,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   /// 画面未揭幕前先压住播放，等画面出来再出声
   bool _pendingPlay = false;
   bool _ended = false;
-  bool _onlineClosing = false;
+  bool _routePopped = false;
   bool _downloadSubmitting = false;
   String? _error;
 
@@ -469,14 +468,14 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     if (link == null || _downloadSubmitting) return;
     setState(() => _downloadSubmitting = true);
     _syncPip();
-    bool isActive() => mounted && !_onlineClosing;
+    bool isActive() => mounted && !_routePopped;
     try {
       final result = await enqueueVideoDownload(
         link,
         _title ?? '',
         isActive: isActive,
       );
-      if (!mounted || _onlineClosing || result == null) return;
+      if (!mounted || _routePopped || result == null) return;
       if (result.alreadyExists) {
         DownloadQueueToast.showExisting(context);
       } else {
@@ -1304,7 +1303,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   void _saveProgress() {
     final repo = _repo;
     final uri = _uri;
-    if (repo == null || uri == null || uri.isEmpty || _onlineClosing) return;
+    if (repo == null || uri == null || uri.isEmpty || _routePopped) return;
     if (_ended && !_online) {
       repo.remove(uri);
       return;
@@ -1545,10 +1544,9 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       canPop: !_wantFullscreen,
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) {
-          if (_online) {
-            _saveProgress();
-            _onlineClosing = true;
-          }
+          // 首页会在路由返回时读取进度，不能等退场动画结束后再保存。
+          _saveProgress();
+          _routePopped = true;
           return;
         }
         if (_wantFullscreen) {

@@ -1,26 +1,48 @@
 import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../../app/router.dart' show routeObserver;
 import '../../../core/layout/yb_orientation.dart';
 import '../../../core/theme/yb_theme.dart';
+import '../../home/state/home_feed.dart';
 
 /// 应用外壳：竖屏、底部四栏。播放页是全屏路由，不在此壳内。
-class YbShell extends StatefulWidget {
+class YbShell extends ConsumerStatefulWidget {
   const YbShell({super.key, required this.shell});
 
   final StatefulNavigationShell shell;
 
   @override
-  State<YbShell> createState() => _YbShellState();
+  ConsumerState<YbShell> createState() => _YbShellState();
 }
 
-class _YbShellState extends State<YbShell> {
+class _YbShellState extends ConsumerState<YbShell> with RouteAware {
   @override
   void initState() {
     super.initState();
     YbOrientation.lockPortrait();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // 播放页压在根导航上，只有壳层路由能收到它的 push/pop 回调
+    routeObserver.subscribe(this, ModalRoute.of(context)!);
+  }
+
+  @override
+  void didPopNext() {
+    // 从播放页/在线页等全屏路由返回：静默刷新续播与最近入库
+    ref.read(homeFeedProvider.notifier).reload();
+  }
+
+  @override
+  void dispose() {
+    routeObserver.unsubscribe(this);
+    super.dispose();
   }
 
   @override
@@ -30,10 +52,17 @@ class _YbShellState extends State<YbShell> {
       body: widget.shell,
       bottomNavigationBar: _BottomBar(
         index: widget.shell.currentIndex,
-        onSelect: (i) => widget.shell.goBranch(
-          i,
-          initialLocation: i == widget.shell.currentIndex,
-        ),
+        onSelect: (i) {
+          // 切回首页：静默刷新续播与最近入库（IndexedStack 下首页常驻，
+          // 不刷新会拿到进入播放页之前的旧数据）
+          if (i == 0 && widget.shell.currentIndex != 0) {
+            ref.read(homeFeedProvider.notifier).reload();
+          }
+          widget.shell.goBranch(
+            i,
+            initialLocation: i == widget.shell.currentIndex,
+          );
+        },
       ),
     );
   }

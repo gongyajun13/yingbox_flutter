@@ -49,3 +49,11 @@ String formatBytes(int bytes) {
       : value.toStringAsFixed(1);
   return '$text ${units[unit]}';
 }
+
+/// 秒 → `mm:ss` / `h:mm:ss`
+String formatTimecode(Duration d) {
+  final h = d.inHours;
+  final m = d.inMinutes.remainder(60).toString().padLeft(2, '0');
+  final s = d.inSeconds.remainder(60).toString().padLeft(2, '0');
+  return h > 0 ? '$h:$m:$s' : '$m:$s';
+}

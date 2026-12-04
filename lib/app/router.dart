@@ -25,10 +25,14 @@ abstract final class YbRoutes {
 
 final _rootKey = GlobalKey<NavigatorState>(debugLabel: 'root');
 
+/// 全局路由观察者：首页用它感知播放页/在线页返回等可见性变化。
+final routeObserver = RouteObserver<ModalRoute<void>>();
+
 final routerProvider = Provider<GoRouter>((ref) {
   return GoRouter(
     navigatorKey: _rootKey,
     initialLocation: YbRoutes.home,
+    observers: [routeObserver],
     routes: [
       StatefulShellRoute.indexedStack(
         builder: (context, state, shell) => YbShell(shell: shell),
