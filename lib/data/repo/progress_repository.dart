@@ -18,6 +18,11 @@ class PlayProgress {
   final DateTime updatedAt;
 
   double get ratio => durationMs <= 0 ? 0 : positionMs / durationMs;
+
+  int get resumePositionMs =>
+      positionMs > 5000 && ratio < 0.95 && durationMs - positionMs >= 3000
+      ? positionMs
+      : 0;
 }
 
 /// 续播进度读写。每 5 秒 + 暂停/退出时由播放页写入。
@@ -63,6 +68,36 @@ class ProgressRepository {
       limit: limit,
     );
     return rows.map(_map).toList();
+  }
+
+  Future<List<PlayProgress>> onlineHistory() async {
+    final rows = await _db.raw.query(
+      'play_progress',
+      where: 'uri LIKE ?',
+      whereArgs: ['https://%'],
+      orderBy: 'updated_at DESC',
+    );
+    return rows.map(_map).toList();
+  }
+
+  Future<void> recordOnlineOpen(String uri, String title) async {
+    await _db.raw.transaction((txn) async {
+      final updatedAt = DateTime.now().millisecondsSinceEpoch;
+      final updated = await txn.update(
+        'play_progress',
+        {'updated_at': updatedAt},
+        where: 'uri = ?',
+        whereArgs: [uri],
+      );
+      if (updated > 0) return;
+      await txn.insert('play_progress', {
+        'uri': uri,
+        'title': title,
+        'position_ms': 0,
+        'duration_ms': 0,
+        'updated_at': updatedAt,
+      });
+    });
   }
 
   PlayProgress _map(Map<String, Object?> row) => PlayProgress(

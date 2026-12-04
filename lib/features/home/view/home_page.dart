@@ -142,6 +142,30 @@ class _HomePageState extends ConsumerState<HomePage>
                     ),
                   ),
                   SliverToBoxAdapter(
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(
+                        YbSpace.x6,
+                        YbSpace.x2,
+                        YbSpace.x6,
+                        YbSpace.x3,
+                      ),
+                      child: _Reveal(
+                        animation: _entry,
+                        start: 0.18,
+                        end: 0.68,
+                        child: Card(
+                          margin: EdgeInsets.zero,
+                          child: ListTile(
+                            leading: const Icon(Icons.link_rounded),
+                            title: const Text('在线视频'),
+                            trailing: const Icon(Icons.chevron_right_rounded),
+                            onTap: () => context.push(YbRoutes.online),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  SliverToBoxAdapter(
                     child: _Reveal(
                       animation: _entry,
                       start: 0.2,

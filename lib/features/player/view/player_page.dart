@@ -14,6 +14,8 @@ import '../../../core/layout/yb_orientation.dart';
 import '../../../core/system/yb_device_control.dart';
 import '../../../core/theme/yb_theme.dart';
 import '../../../data/repo/progress_repository.dart';
+import '../../downloads/state/download_providers.dart';
+import '../../downloads/view/download_queue_toast.dart';
 import '../../home/data/demo_feed.dart';
 import '../data/subtitle_parser.dart';
 import '../../library/data/video_item.dart' show formatClock;
@@ -63,6 +65,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     with TickerProviderStateMixin, WidgetsBindingObserver {
   /// 没有 uri 的演示条目走模拟进度，保持首页概念稿能动；媒体库的真实文件一律走内核。
   bool get _demo => _uri == null || _uri!.isEmpty;
+  bool get _online => Uri.tryParse(_uri ?? '')?.scheme == 'https';
 
   late final Duration _demoDuration =
       _parseDuration(widget.durationText) ??
@@ -80,9 +83,12 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   bool _playing = false;
   bool _buffering = false;
   bool _ready = false;
+
   /// 画面未揭幕前先压住播放，等画面出来再出声
   bool _pendingPlay = false;
   bool _ended = false;
+  bool _onlineClosing = false;
+  bool _downloadSubmitting = false;
   String? _error;
 
   /// 内核给的画面旋转与旋转后的宽高比
@@ -134,7 +140,24 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   /// 倍速气泡：锚在倍速按钮上，宽度与按钮一致
   static const double _speedPopW = 50;
   static const double _speedPopH = 162;
+
   /// 上次选中的倍速：跨播放页、跨启动沿用（同原生 YbPlaybackProgress）
+  static const _pipChannel = MethodChannel('yingbox/pip');
+  static const _autoPipKey = 'yb.autoPip';
+  static const _mediaControlsKey = 'yb.mediaControls';
+  static const _holdSpeedKey = 'yb.holdSpeed';
+
+  bool _pipSupported = false;
+  bool _autoPip = false;
+  bool _inPip = false;
+  bool _pipMenuOpen = false;
+  bool _mediaControls = false;
+  bool _sessionActive = false;
+  bool _background = false;
+  bool _switching = false;
+  double _holdSpeed = 2;
+  double _holdStart = 2;
+
   static const String _speedKey = 'yb.playbackSpeed';
   static const String _autoNextKey = 'yb.autoNext';
   static const String _modeKey = 'yb.playbackMode';
@@ -163,13 +186,21 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   int _sleepRemaining = 0;
   Timer? _sleepTimer;
 
-  // ---- 外挂字幕 ----
-  static const List<double> _subSizes = [14, 17, 20];
+  // ---- 字幕 ----
+  static const List<double> _subSizes = [14, 18, 24];
   bool _subEnabled = true;
   int _subSizeIdx = 1;
   bool _subLoading = false;
   List<SubtitleCue> _cues = const [];
   String? _subLabel;
+  String? _subCharset;
+  String? _embeddedTrackId;
+  String? _embeddedCue;
+  int _subtitleRequest = 0;
+  List<YbSubtitleTrack> _subtitleTracks = const [];
+  String get _subtitleKey => 'yb.embeddedSubtitle.${_videoId ?? _uri}';
+  String? get _subtitleText =>
+      _embeddedTrackId == null ? cueTextAt(_cues, _position) : _embeddedCue;
   String? _manualSubUri;
 
   // ---- 音轨 ----
@@ -182,6 +213,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   /// 连播切集时的「即将播放」提示
   String? _nextHint;
   Timer? _hintTimer;
+
   /// 倍速档位随内核能力变化：ijk 软解上限 4×，Media3 硬解上限 8×
   List<double> get _speeds => _engine == YbEngine.ijk
       ? const [0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4]
@@ -204,7 +236,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       ? 0
       : (_position.inMilliseconds / _duration.inMilliseconds).clamp(0.0, 1.0);
 
-  double get _effectiveSpeed => _speedHud ? 3 : _speed;
+  double get _effectiveSpeed => _speedHud ? _holdSpeed : _speed;
 
   double get _bufferedRatio => _duration.inMilliseconds == 0
       ? 0
@@ -221,6 +253,9 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     _videoId = widget.videoId;
     final prefs = ref.read(preferencesProvider);
     _speed = prefs.getDouble(_speedKey) ?? 1;
+    _holdSpeed = (prefs.getDouble(_holdSpeedKey) ?? 2).clamp(2, 6);
+    _autoPip = prefs.getBool(_autoPipKey) ?? false;
+    _mediaControls = prefs.getBool(_mediaControlsKey) ?? false;
     _autoNext = prefs.getBool(_autoNextKey) ?? true;
     _mode = _PlaybackMode.values.firstWhere(
       (m) => m.name == prefs.getString(_modeKey),
@@ -239,6 +274,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     } else {
       // 看片不熄屏；退出播放页在 dispose 里撤销
       YbDeviceControl.keepScreenOn(true);
+      unawaited(_setupPip());
       _buffering = true;
       _repo = ref.read(progressRepositoryProvider);
       _bindPlayer();
@@ -252,14 +288,208 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     _loadDeviceLevels();
   }
 
-  /// 退后台 / 锁屏：先暂停再落一次进度，避免后台空转掉电与进度丢失。
-  /// 目前还没有 PiP 和后台播放服务，所以一律暂停（同原生 ON_STOP 分支）。
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (_demo) return;
-    if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
-      _player?.pause();
+    if (state == AppLifecycleState.resumed) {
+      _background = false;
+      if (_mediaControls && !_sessionActive) unawaited(_updateMediaControls());
+    }
+    if (state == AppLifecycleState.paused) {
+      _background = true;
+      _endHoldSpeed();
       _saveProgress();
+      unawaited(_pauseIfBackgrounded());
+    }
+  }
+
+  Future<void> _pauseIfBackgrounded() async {
+    final player = _player;
+    final pip =
+        _pipSupported &&
+        (await _pipChannel.invokeMethod<bool>('active') ?? false);
+    if (mounted &&
+        _background &&
+        !pip &&
+        !_sessionActive &&
+        player == _player) {
+      await player?.pause();
+    }
+  }
+
+  Future<void> _setupPip() async {
+    _pipChannel.setMethodCallHandler((call) async {
+      if (call.method != 'changed' || !mounted) return;
+      _endHoldSpeed();
+      final wasInPip = _inPip;
+      setState(() {
+        _inPip = call.arguments == true;
+        _panelTab = null;
+        _hudVisible = false;
+        _seeking = false;
+        _dragging = false;
+      });
+      _closeSpeedPop();
+      if (wasInPip && !_inPip && _background) {
+        // The resume event can follow the mode change when expanding PiP.
+        Future<void>.delayed(const Duration(milliseconds: 250), () {
+          if (mounted) unawaited(_pauseIfBackgrounded());
+        });
+      }
+    });
+    final supported =
+        await _pipChannel.invokeMethod<bool>('supported') ?? false;
+    if (!mounted) return;
+    setState(() => _pipSupported = supported);
+    _syncPip();
+  }
+
+  void _syncPip() {
+    if (!_pipSupported) return;
+    final eligible = _ready && _error == null && !_ended;
+    unawaited(
+      _pipChannel.invokeMethod<void>('configure', {
+        'width': eligible ? _videoW : 0,
+        'height': eligible ? _videoH : 0,
+        'auto':
+            eligible &&
+            _playing &&
+            _autoPip &&
+            !_pipMenuOpen &&
+            !_downloadSubmitting,
+      }),
+    );
+  }
+
+  Future<void> _openPipMenu() async {
+    _pipMenuOpen = true;
+    _syncPip();
+    final enter = await showModalBottomSheet<bool>(
+      context: context,
+      builder: (context) => SafeArea(
+        child: StatefulBuilder(
+          builder: (context, refresh) => Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(
+                enabled: _ready && _videoW > 0 && _error == null && !_ended,
+                title: const Text('立即进入小窗'),
+                onTap: () => Navigator.pop(context, true),
+              ),
+              SwitchListTile(
+                title: const Text('自动进小窗'),
+                value: _autoPip,
+                onChanged: (enabled) {
+                  _setAutoPip(enabled);
+                  refresh(() {});
+                },
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    _pipMenuOpen = false;
+    if (!mounted) return;
+    _syncPip();
+    if (enter == true) await _enterPip();
+  }
+
+  void _setAutoPip(bool enabled) {
+    setState(() => _autoPip = enabled);
+    ref.read(preferencesProvider).setBool(_autoPipKey, enabled);
+    _syncPip();
+  }
+
+  Future<void> _enterPip() async {
+    _syncPip();
+    final entered = await _pipChannel.invokeMethod<bool>('enter') ?? false;
+    if (mounted && !entered) _showHint('无法进入小窗，请检查系统画中画权限');
+  }
+
+  Future<void> _updateMediaControls() async {
+    final player = _player;
+    if (player == null || player.engine != YbEngine.exo) {
+      _sessionActive = false;
+      return;
+    }
+    final active = await player.setMediaControls(
+      enabled: _mediaControls,
+      previous: _queueIndex > 0,
+      next: _queueIndex >= 0 && _queueIndex + 1 < _queue.length,
+    );
+    if (mounted && player == _player) _sessionActive = active;
+  }
+
+  Future<void> _toggleMediaControls() async {
+    final enabled = !_mediaControls;
+    setState(() => _mediaControls = enabled);
+    ref.read(preferencesProvider).setBool(_mediaControlsKey, enabled);
+    await _updateMediaControls();
+    if (mounted && enabled && !_sessionActive) _showHint('媒体通知暂时无法启用');
+  }
+
+  void _startHoldSpeed() {
+    if (_locked) return;
+    HapticFeedback.mediumImpact();
+    _pulse.repeat();
+    _hideTimer?.cancel();
+    _holdStart = _holdSpeed;
+    _player?.setSpeed(_holdSpeed);
+    setState(() {
+      _speedHud = true;
+      _controlsVisible = false;
+    });
+  }
+
+  void _updateHoldSpeed(LongPressMoveUpdateDetails details) {
+    if (!_speedHud) return;
+    final distancePerStep = (context.size!.width / 5).clamp(48, 100);
+    final rate = (_holdStart + details.offsetFromOrigin.dx / distancePerStep)
+        .clamp(2.0, 6.0);
+    if ((rate - _holdSpeed).abs() < 0.01) return;
+    setState(() => _holdSpeed = rate);
+    _player?.setSpeed(rate);
+  }
+
+  void _endHoldSpeed() {
+    if (!_speedHud) return;
+    _pulse.stop();
+    _pulse.reset();
+    _player?.setSpeed(_speed);
+    setState(() {
+      _speedHud = false;
+      _holdSpeed = _holdSpeed.roundToDouble();
+    });
+    ref.read(preferencesProvider).setDouble(_holdSpeedKey, _holdSpeed);
+  }
+
+  Future<void> _downloadOnlineVideo() async {
+    final link = _uri;
+    if (link == null || _downloadSubmitting) return;
+    setState(() => _downloadSubmitting = true);
+    _syncPip();
+    bool isActive() => mounted && !_onlineClosing;
+    try {
+      final queued = await enqueueVideoDownload(
+        ref,
+        link,
+        _title ?? '',
+        isActive: isActive,
+      );
+      if (mounted && queued && !_onlineClosing) {
+        DownloadQueueToast.show(context);
+      }
+    } on PlatformException catch (error) {
+      if (isActive()) _showHint(error.message ?? '无法添加下载');
+    } catch (_) {
+      if (isActive()) _showHint('无法添加下载，请重试');
+    } finally {
+      if (isActive()) {
+        setState(() => _downloadSubmitting = false);
+        _syncPip();
+        _scheduleHide();
+      }
     }
   }
 
@@ -300,7 +530,16 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       return;
     }
     _saveProgress();
+    if (_switching) return;
+    _switching = true;
+    _endHoldSpeed();
     final old = _player;
+    final nextEngine = ybNeedsIjk(v.uri, displayName: v.title)
+        ? YbEngine.ijk
+        : YbEngine.exo;
+    final reuse = old?.engine == YbEngine.exo && nextEngine == YbEngine.exo
+        ? old
+        : null;
     _player = null;
     _events?.cancel();
     _events = null;
@@ -327,16 +566,32 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       _cues = const [];
       _subLabel = null;
       _subLoading = false;
+      _subCharset = null;
+      _embeddedCue = null;
+      _embeddedTrackId = null;
+      _subtitleTracks = const [];
       _manualSubUri = null;
       _audioTracks = const [];
       _audioTracksLoading = false;
     });
-    await old?.dispose();
-    if (!mounted) return;
-    _kb.repeat(reverse: true);
-    await _bindPlayer();
-    _loadCover(v.id);
-    _resolveSubtitle();
+    _syncPip();
+    try {
+      if (reuse == null) {
+        _sessionActive = false;
+        await old?.dispose();
+      }
+      if (!mounted) {
+        await reuse?.dispose();
+        return;
+      }
+      _kb.repeat(reverse: true);
+      await _bindPlayer(reuse: reuse);
+      if (!mounted) return;
+      _loadCover(v.id);
+      _resolveSubtitle();
+    } finally {
+      _switching = false;
+    }
   }
 
   Future<void> _loadCover(String id) async {
@@ -351,7 +606,10 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       _setSleep(0);
       return;
     }
-    if (!_autoNext) return;
+    if (!_autoNext) {
+      _showHint('本集播放结束，已停止自动连播');
+      return;
+    }
     _advance();
   }
 
@@ -372,13 +630,13 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         next = pool[Random().nextInt(pool.length)];
     }
     final item = _queue[next];
-    _showNextHint(item.title);
+    _showHint('即将播放：${item.title}');
     _switchTo(item);
   }
 
-  void _showNextHint(String title) {
+  void _showHint(String message) {
     _hintTimer?.cancel();
-    setState(() => _nextHint = '即将播放：$title');
+    setState(() => _nextHint = message);
     _hintTimer = Timer(const Duration(seconds: 3), () {
       if (mounted) setState(() => _nextHint = null);
     });
@@ -493,7 +751,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     ref.read(preferencesProvider).setString(_modeKey, mode.name);
   }
 
-  Future<void> _loadDeviceLevels() async {    final b = await YbDeviceControl.brightness();
+  Future<void> _loadDeviceLevels() async {
+    final b = await YbDeviceControl.brightness();
     final v = await YbDeviceControl.volume();
     if (!mounted) return;
     setState(() {
@@ -559,6 +818,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       _saveProgress();
       _events?.cancel();
       _player?.dispose();
+      _pipChannel.setMethodCallHandler(null);
+      if (_pipSupported) unawaited(_pipChannel.invokeMethod<void>('configure'));
       // 恢复系统级状态：常亮标记与手势期覆盖的窗口亮度
       YbDeviceControl.keepScreenOn(false);
       YbDeviceControl.resetBrightness();
@@ -590,30 +851,29 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
 
   // ---------------- 内核 ----------------
 
-  Future<void> _bindPlayer() async {
+  Future<void> _bindPlayer({YbPlayer? reuse}) async {
     final uri = _uri!;
     final repo = _repo;
     var resume = 0;
     if (repo != null) {
       try {
         final saved = await repo.of(uri);
-        if (saved != null && saved.positionMs > 5000 && saved.ratio < 0.95) {
-          resume = saved.positionMs;
-        }
+        resume = saved?.resumePositionMs ?? 0;
       } catch (_) {
         // 续播读不到就从头发车
       }
     }
 
     try {
-      final engine =
-          ybNeedsIjk(uri, displayName: _title) ? YbEngine.ijk : YbEngine.exo;
+      final engine = ybNeedsIjk(uri, displayName: _title)
+          ? YbEngine.ijk
+          : YbEngine.exo;
       _engine = engine;
       // 档位随内核变化：超出当前内核上限的倍速回落到就近档
       if (!_speeds.contains(_speed)) {
         _speed = _speeds.where((s) => s <= _speed).lastOrNull ?? 1;
       }
-      final player = await YbPlayer.create(engine: engine);
+      final player = reuse ?? await YbPlayer.create(engine: engine);
       if (!mounted) {
         await player.dispose();
         return;
@@ -624,7 +884,11 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         _resumeMs = resume > 0 ? resume : null;
         _buffering = true;
       });
-      await player.open(uri);
+      await player.open(uri, title: _title);
+      await _updateMediaControls();
+      if (_background && !_inPip && !_sessionActive) {
+        await _pauseIfBackgrounded();
+      }
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -650,11 +914,14 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
             _hideTimer?.cancel();
           }
         });
-        if (state == 'ended') _onEnded();
+        if (state == 'ended') {
+          if (_online) _saveProgress();
+          _onEnded();
+        }
         if (state == 'ready') {
           _kb.stop();
           // 开播 / 切集就绪后沿用页面倍速，保证底栏显示与实际一致
-          if (_speed != 1) _player?.setSpeed(_speed);
+          _player?.setSpeed(_effectiveSpeed);
           // 画面还没揭幕：先压住声音，等 settled 再起播
           if (!_stageSettled) {
             _pendingPlay = true;
@@ -696,6 +963,26 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
           _videoH = turned ? w : h;
         });
         _decideOrientationByVideo();
+      case 'subtitleTracks':
+        final tracks = event.subtitleTracks;
+        final id = ref.read(preferencesProvider).getString(_subtitleKey);
+        setState(() => _subtitleTracks = tracks);
+        final next = tracks.any((track) => track.id == id) ? id : null;
+        if (next != _embeddedTrackId) {
+          setState(() => _embeddedTrackId = next);
+          if (next == null) unawaited(_resolveSubtitle());
+        }
+        if (next != null && _subEnabled) _player?.selectSubtitleTrack(next);
+      case 'subtitleCue':
+        setState(() => _embeddedCue = event.data['text'] as String?);
+      case 'mediaSkip':
+        final delta = event.data['direction'] as int? ?? 0;
+        final index = _queueIndex + delta;
+        if (delta != 0 && index >= 0 && index < _queue.length) {
+          final item = _queue[index];
+          _showHint('即将播放：${item.title}');
+          unawaited(_switchTo(item));
+        }
       case 'error':
         setState(() {
           _error = event.message ?? '播放失败';
@@ -703,13 +990,16 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
           _buffering = false;
         });
     }
+    if (const {'state', 'playing', 'videoSize', 'error'}.contains(event.type)) {
+      _syncPip();
+    }
   }
 
   /// 竖屏显示「进横屏」，横屏显示「回竖屏」
   _GlyphKind get _rotateGlyph =>
       MediaQuery.orientationOf(context) == Orientation.landscape
-          ? _GlyphKind.rotatePortrait
-          : _GlyphKind.rotate;
+      ? _GlyphKind.rotatePortrait
+      : _GlyphKind.rotate;
 
   /// 时间码：比正文更小，靠字距和透明度区分层级
   TextStyle _timeStyle({required double alpha}) => YbText.timecode.copyWith(
@@ -733,7 +1023,6 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     ref.read(preferencesProvider).setDouble(_speedKey, v);
   }
 
-
   // ---------------------------------------------------------------------------
   // 外挂字幕：原生负责找文件与解码，这里负责解析、记忆与渲染
   // ---------------------------------------------------------------------------
@@ -745,7 +1034,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   Future<void> _resolveSubtitle() async {
     final id = _videoId;
     final uri = _uri;
-    if (id == null || uri == null) return;
+    if (id == null || uri == null || _embeddedTrackId != null) return;
+    final request = ++_subtitleRequest;
     final prefs = ref.read(preferencesProvider);
     _manualSubUri = prefs.getString(_manualSubKey(id));
     if (!_subEnabled) return;
@@ -753,6 +1043,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     setState(() {
       _cues = const [];
       _subLabel = null;
+      _subCharset = null;
       _subLoading = true;
     });
 
@@ -765,7 +1056,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       final files = await YbSubtitle.listFor(uri);
       if (files.isNotEmpty) file = files.first;
     }
-    if (!mounted || _videoId != id) return;
+    if (!mounted || _videoId != id || request != _subtitleRequest) return;
 
     if (file == null) {
       setState(() {
@@ -774,17 +1065,31 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       });
       return;
     }
-    await _loadSubtitleFile(file, id);
+    await _loadSubtitleFile(file, id, request);
   }
 
-  Future<void> _loadSubtitleFile(YbSubtitleFile file, String id) async {
-    final decoded = await YbSubtitle.read(file.uri);
-    if (!mounted || _videoId != id) return;
+  Future<void> _loadSubtitleFile(
+    YbSubtitleFile file,
+    String id,
+    int request,
+  ) async {
+    final decoded = await YbSubtitle.read(file.uri, name: file.name);
+    if (!mounted || _videoId != id || request != _subtitleRequest) return;
     final cues = decoded == null
         ? const <SubtitleCue>[]
-        : parseSubtitles(decoded.text);
+        : decoded.timedCues
+                  ?.map(
+                    (cue) => SubtitleCue(
+                      start: Duration(milliseconds: cue.startMs),
+                      end: Duration(milliseconds: cue.endMs),
+                      text: cue.text,
+                    ),
+                  )
+                  .toList() ??
+              parseSubtitles(decoded.text);
     setState(() {
       _subLoading = false;
+      _subCharset = decoded?.charset;
       _subLabel = decoded == null ? '字幕读取失败' : file.label;
       _cues = cues;
     });
@@ -796,6 +1101,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     if (id == null) return;
     final file = await YbSubtitle.pick();
     if (file == null || !mounted || _videoId != id) return;
+    await _selectEmbeddedTrack(null, resolveExternal: false);
+    if (!mounted || _videoId != id) return;
     final prefs = ref.read(preferencesProvider);
     prefs.setString(_manualSubKey(id), file.uri);
     prefs.setString(_manualSubNameKey(id), file.name);
@@ -804,7 +1111,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       _subLoading = true;
       _subLabel = file.label;
     });
-    await _loadSubtitleFile(file, id);
+    await _loadSubtitleFile(file, id, ++_subtitleRequest);
   }
 
   /// 忘掉手动指定的字幕，回到同目录自动匹配
@@ -818,8 +1125,33 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     await _resolveSubtitle();
   }
 
+  Future<void> _selectEmbeddedTrack(
+    String? id, {
+    bool resolveExternal = true,
+  }) async {
+    final prefs = ref.read(preferencesProvider);
+    ++_subtitleRequest;
+    setState(() {
+      _embeddedTrackId = id;
+      _embeddedCue = null;
+      _subCharset = null;
+      _cues = const [];
+      _subLoading = false;
+    });
+    if (id == null) {
+      unawaited(prefs.remove(_subtitleKey));
+    } else {
+      unawaited(prefs.setString(_subtitleKey, id));
+    }
+    if (_engine == YbEngine.exo) {
+      await _player?.selectSubtitleTrack(_subEnabled ? id : null);
+    }
+    if (mounted && id == null && resolveExternal) await _resolveSubtitle();
+  }
+
   void _setSubEnabled(bool on) {
     if (on == _subEnabled) return;
+    ++_subtitleRequest;
     ref.read(preferencesProvider).setBool(_subEnabledKey, on);
     setState(() {
       _subEnabled = on;
@@ -829,7 +1161,10 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         _subLoading = false;
       }
     });
-    if (on) _resolveSubtitle();
+    if (_engine == YbEngine.exo) {
+      _player?.selectSubtitleTrack(on ? _embeddedTrackId : null);
+    }
+    if (on && _embeddedTrackId == null) _resolveSubtitle();
   }
 
   void _setSubSize(int index) {
@@ -959,18 +1294,20 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   void _saveProgress() {
     final repo = _repo;
     final uri = _uri;
-    if (repo == null || uri == null || uri.isEmpty) return;
-    if (_ended) {
+    if (repo == null || uri == null || uri.isEmpty || _onlineClosing) return;
+    if (_ended && !_online) {
       repo.remove(uri);
       return;
     }
-    if (_duration.inMilliseconds <= 0 || _position.inMilliseconds < 3000) {
+    if (_resumeMs != null ||
+        _duration.inMilliseconds <= 0 ||
+        (!_ended && _position.inMilliseconds < 3000)) {
       return;
     }
     repo.save(
       uri: uri,
       title: _title ?? '',
-      positionMs: _position.inMilliseconds,
+      positionMs: _ended ? 0 : _position.inMilliseconds,
       durationMs: _duration.inMilliseconds,
     );
   }
@@ -1092,7 +1429,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     setState(() => _stageSettled = true);
     if (_pendingPlay) {
       _pendingPlay = false;
-      _player?.play();
+      if (!_background || _inPip || _sessionActive) _player?.play();
     }
   }
 
@@ -1106,7 +1443,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   }
 
   bool _windowIsLandscape() {
-    final size = WidgetsBinding.instance.platformDispatcher.views.first.physicalSize;
+    final size =
+        WidgetsBinding.instance.platformDispatcher.views.first.physicalSize;
     return size.width > size.height;
   }
 
@@ -1118,25 +1456,23 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         r == 1
             ? const [DeviceOrientation.landscapeLeft]
             : r == 3
-                ? const [DeviceOrientation.landscapeRight]
-                : r == 2
-                    ? const [DeviceOrientation.portraitDown]
-                    : const [DeviceOrientation.portraitUp],
+            ? const [DeviceOrientation.landscapeRight]
+            : r == 2
+            ? const [DeviceOrientation.portraitDown]
+            : const [DeviceOrientation.portraitUp],
       );
       return;
     }
     if (_wantFullscreen) {
-      await SystemChrome.setPreferredOrientations(
-        const [
-          DeviceOrientation.landscapeLeft,
-          DeviceOrientation.landscapeRight,
-        ],
-      );
+      await SystemChrome.setPreferredOrientations(const [
+        DeviceOrientation.landscapeLeft,
+        DeviceOrientation.landscapeRight,
+      ]);
       await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     } else {
-      await SystemChrome.setPreferredOrientations(
-        const [DeviceOrientation.portraitUp],
-      );
+      await SystemChrome.setPreferredOrientations(const [
+        DeviceOrientation.portraitUp,
+      ]);
       await SystemChrome.setEnabledSystemUIMode(
         SystemUiMode.manual,
         overlays: SystemUiOverlay.values,
@@ -1167,11 +1503,44 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     final landscape =
         MediaQuery.orientationOf(context) == Orientation.landscape;
 
+    final pipPlayer = _player;
+    if (_inPip) {
+      return Scaffold(
+        backgroundColor: Colors.black,
+        body: Stack(
+          fit: StackFit.expand,
+          children: [
+            if (pipPlayer != null)
+              Center(
+                child: AspectRatio(
+                  aspectRatio: _videoAspect,
+                  child: RotatedBox(
+                    quarterTurns: _rotation ~/ 90,
+                    child: Texture(textureId: pipPlayer.textureId),
+                  ),
+                ),
+              ),
+            if (_subEnabled && _subtitleText != null)
+              Align(
+                alignment: Alignment.bottomCenter,
+                child: _SubtitleLine(text: _subtitleText, fontSize: 11),
+              ),
+          ],
+        ),
+      );
+    }
+
     return PopScope(
       // 横屏时先回竖屏，不直接退出播放页
       canPop: !_wantFullscreen,
       onPopInvokedWithResult: (didPop, _) {
-        if (didPop) return;
+        if (didPop) {
+          if (_online) {
+            _saveProgress();
+            _onlineClosing = true;
+          }
+          return;
+        }
         if (_wantFullscreen) {
           setState(() => _exitFullscreen = true);
           _applyOrientation();
@@ -1227,29 +1596,14 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                   // 锁定时单击/双击都不响应，只留顶部解锁胶囊
                   onTap: _locked ? null : _toggleControls,
                   onDoubleTap: _locked ? null : _togglePlay,
-                  onLongPressStart: (_) {
-                    if (_locked) return;
-                    HapticFeedback.mediumImpact();
-                    _pulse.repeat();
-                    _hideTimer?.cancel();
-                    _player?.setSpeed(3);
-                    // 长按即进入纯净画面：只留顶部一枚倍速胶囊
-                    setState(() {
-                      _speedHud = true;
-                      _controlsVisible = false;
-                    });
-                  },
+                  onLongPressStart: (_) => _startHoldSpeed(),
+                  onLongPressMoveUpdate: _updateHoldSpeed,
+                  onLongPressEnd: (_) => _endHoldSpeed(),
+                  onLongPressCancel: _endHoldSpeed,
                   onVerticalDragStart: _onVerticalStart,
                   onVerticalDragUpdate: _onVerticalUpdate,
                   onVerticalDragEnd: (_) => _onVerticalEnd(),
                   onVerticalDragCancel: _onVerticalEnd,
-                  onLongPressEnd: (_) {
-                    if (!_speedHud) return;
-                    _pulse.stop();
-                    _pulse.reset();
-                    _player?.setSpeed(_speed);
-                    setState(() => _speedHud = false);
-                  },
                   onHorizontalDragStart: (_) {
                     if (_locked) return;
                     _hideTimer?.cancel();
@@ -1285,7 +1639,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                       _scheduleHide();
                       return;
                     }
-                    final target = _position +
+                    final target =
+                        _position +
                         Duration(milliseconds: (_seekPreview * 1000).round());
                     setState(() {
                       _position = target;
@@ -1348,7 +1703,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                         bottom: false,
                         child: Padding(
                           padding: EdgeInsets.only(
-                            top: MediaQuery.orientationOf(context) ==
+                            top:
+                                MediaQuery.orientationOf(context) ==
                                     Orientation.landscape
                                 ? 10
                                 : 96,
@@ -1450,6 +1806,34 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                                   ],
                                 ),
                               ),
+                            if (!_demo && _pipSupported) ...[
+                              _ToolChip(
+                                label: '小窗',
+                                selected: _autoPip,
+                                onTap: _openPipMenu,
+                              ),
+                              const SizedBox(width: 6),
+                            ],
+                            if (!_demo && _engine == YbEngine.exo) ...[
+                              _ToolChip(
+                                label: '通知',
+                                selected: _mediaControls,
+                                onTap: _toggleMediaControls,
+                              ),
+                              const SizedBox(width: 6),
+                            ],
+                            if (canDownloadVideo(Uri.tryParse(_uri ?? '')))
+                              IconButton(
+                                tooltip: '下载视频',
+                                onPressed: _downloadSubmitting
+                                    ? null
+                                    : _downloadOnlineVideo,
+                                icon: const Icon(
+                                  Icons.download_rounded,
+                                  size: 21,
+                                ),
+                                color: YbColors.text,
+                              ),
                             const SizedBox(width: 8),
                             _GlassCircle(
                               glyph: _GlyphKind.lock,
@@ -1519,8 +1903,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                                     : _GlyphKind.play,
                                 size: landscape ? 21 : 22,
                                 box: landscape ? 36 : 38,
-                                color:
-                                    YbColors.accent.withValues(alpha: 0.95),
+                                color: YbColors.accent.withValues(alpha: 0.95),
                                 onTap: _togglePlay,
                               ),
                               SizedBox(width: landscape ? 10 : 8),
@@ -1591,8 +1974,9 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                                         style: YbText.caption.copyWith(
                                           fontSize: 11.5,
                                           fontWeight: FontWeight.w500,
-                                          color: YbColors.accent
-                                              .withValues(alpha: 0.9),
+                                          color: YbColors.accent.withValues(
+                                            alpha: 0.9,
+                                          ),
                                         ),
                                       ),
                                     ),
@@ -1641,13 +2025,13 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                 ),
 
               // 外挂字幕：自绘在画面下方，控制栏 / 面板出现时上抬避让
-              if (_subEnabled && _cues.isNotEmpty)
+              if (_subEnabled && _subtitleText != null)
                 Positioned(
                   left: 20,
                   right: 20,
                   bottom: _subtitleBottom(padding.bottom, landscape),
                   child: _SubtitleLine(
-                    text: cueTextAt(_cues, _position),
+                    text: _subtitleText,
                     fontSize: _subSizes[_subSizeIdx],
                   ),
                 ),
@@ -1674,6 +2058,10 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                         subEnabled: _subEnabled,
                         subSizeIdx: _subSizeIdx,
                         subLabel: _subLabel,
+                        subCharset: _subCharset,
+                        subtitleTracks: _subtitleTracks,
+                        embeddedTrackId: _embeddedTrackId,
+                        onEmbeddedTrack: _selectEmbeddedTrack,
                         subLoading: _subLoading,
                         hasManualSub: _manualSubUri != null,
                         onTab: (t) => setState(() => _panelTab = t),
@@ -1744,7 +2132,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                     bottom: false,
                     child: Padding(
                       padding: EdgeInsets.only(
-                        top: MediaQuery.orientationOf(context) ==
+                        top:
+                            MediaQuery.orientationOf(context) ==
                                 Orientation.landscape
                             ? 10
                             : 96,
@@ -1752,8 +2141,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                       child: _SeekPreview(
                         target: Duration(
                           milliseconds:
-                              (_position.inMilliseconds +
-                                      _seekPreview * 1000)
+                              (_position.inMilliseconds + _seekPreview * 1000)
                                   .round()
                                   .clamp(0, _duration.inMilliseconds),
                         ),
@@ -2298,12 +2686,7 @@ enum _GlyphKind {
 }
 
 class _Glyph extends StatelessWidget {
-  const _Glyph(
-    this.kind, {
-    this.size = 22,
-    this.color,
-    this.weight = 1.65,
-  });
+  const _Glyph(this.kind, {this.size = 22, this.color, this.weight = 1.65});
 
   final _GlyphKind kind;
   final double size;
@@ -2415,7 +2798,8 @@ class _GlyphPainter extends CustomPainter {
         );
         canvas.drawCircle(Offset(row.$2, row.$1), 1.9, _fill);
       }
-    } else if (kind == _GlyphKind.subtitle) {      canvas.drawPath(
+    } else if (kind == _GlyphKind.subtitle) {
+      canvas.drawPath(
         _chamfer(const Rect.fromLTWH(3.0, 5.8, 18.0, 12.4), 2.2),
         _stroke,
       );
@@ -2595,7 +2979,11 @@ class _GlyphButtonState extends State<_GlyphButton> {
 }
 
 class _GlassCircle extends StatelessWidget {
-  const _GlassCircle({required this.glyph, required this.onTap, this.size = 44});
+  const _GlassCircle({
+    required this.glyph,
+    required this.onTap,
+    this.size = 44,
+  });
 
   final _GlyphKind glyph;
   final VoidCallback onTap;
@@ -2701,15 +3089,21 @@ class _SpeedPopState extends State<_SpeedPop> {
   );
 
   double _initialOffset() {
-    final i = widget.speeds.indexWhere((v) => (v - widget.current).abs() < 0.001);
+    final i = widget.speeds.indexWhere(
+      (v) => (v - widget.current).abs() < 0.001,
+    );
     if (i < 0) return 0;
     final target = i * _rowStep - (widget.height - _rowStep) / 2;
-    final max = (widget.speeds.length * _rowStep - widget.height).clamp(0.0, 9999.0);
+    final max = (widget.speeds.length * _rowStep - widget.height).clamp(
+      0.0,
+      9999.0,
+    );
     return target.clamp(0.0, max);
   }
 
-  String _label(double v) =>
-      v == v.roundToDouble() ? '${v.toStringAsFixed(1)}×' : '${v.toStringAsFixed(2)}×';
+  String _label(double v) => v == v.roundToDouble()
+      ? '${v.toStringAsFixed(1)}×'
+      : '${v.toStringAsFixed(2)}×';
 
   @override
   void dispose() {
@@ -2832,6 +3226,10 @@ class _ToolsPanel extends StatelessWidget {
     required this.subEnabled,
     required this.subSizeIdx,
     required this.subLabel,
+    required this.subCharset,
+    required this.subtitleTracks,
+    required this.embeddedTrackId,
+    required this.onEmbeddedTrack,
     required this.subLoading,
     required this.hasManualSub,
     required this.audioTracks,
@@ -2859,6 +3257,10 @@ class _ToolsPanel extends StatelessWidget {
   final bool subEnabled;
   final int subSizeIdx;
   final String? subLabel;
+  final String? subCharset;
+  final List<YbSubtitleTrack> subtitleTracks;
+  final String? embeddedTrackId;
+  final ValueChanged<String?> onEmbeddedTrack;
   final bool subLoading;
   final bool hasManualSub;
   final List<YbAudioTrack> audioTracks;
@@ -2920,69 +3322,100 @@ class _ToolsPanel extends StatelessWidget {
                           itemBuilder: (_, i) => _episodeRow(i),
                         ),
                 ),
-                _PanelTab.subtitle => Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 2),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      _section('字幕', [
-                        _ToolChip(
-                          label: '开',
-                          selected: subEnabled,
-                          onTap: () => onSubEnabled(true),
-                        ),
-                        _ToolChip(
-                          label: '关',
-                          selected: !subEnabled,
-                          onTap: () => onSubEnabled(false),
-                        ),
-                      ]),
-                      _section('字号', [
-                        for (var i = 0; i < 3; i++)
+                _PanelTab.subtitle => ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxHeight: MediaQuery.sizeOf(context).height * 0.48,
+                  ),
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.symmetric(vertical: 2),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        _section('字幕', [
                           _ToolChip(
-                            label: const ['小', '中', '大'][i],
-                            selected: subSizeIdx == i,
-                            onTap: () => onSubSize(i),
+                            label: '开',
+                            selected: subEnabled,
+                            onTap: () => onSubEnabled(true),
                           ),
-                      ]),
-                      _section('来源', [
-                        ConstrainedBox(
-                          constraints: const BoxConstraints(maxWidth: 230),
-                          child: Text(
-                            subLabel ??
-                                (subEnabled
-                                    ? (subLoading ? '读取中…' : '未找到同名字幕')
-                                    : '已关闭'),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: YbText.caption.copyWith(
-                              fontSize: 11.5,
-                              color: YbColors.text.withValues(alpha: 0.5),
-                            ),
+                          _ToolChip(
+                            label: '关',
+                            selected: !subEnabled,
+                            onTap: () => onSubEnabled(false),
                           ),
-                        ),
-                      ]),
-                      Padding(
-                        padding: const EdgeInsets.only(left: 6, right: 6, top: 2),
-                        child: Row(
-                          children: [
+                        ]),
+                        _section('字号', [
+                          for (var i = 0; i < 3; i++)
                             _ToolChip(
-                              label: '选择字幕文件',
-                              selected: false,
-                              onTap: onPickSubtitle,
+                              label: const ['小', '中', '大'][i],
+                              selected: subSizeIdx == i,
+                              onTap: () => onSubSize(i),
                             ),
-                            if (hasManualSub) ...[
-                              const SizedBox(width: 6),
+                        ]),
+                        if (subtitleTracks.isNotEmpty)
+                          _section('字幕轨', [
+                            _ToolChip(
+                              label: '外挂',
+                              selected: embeddedTrackId == null,
+                              onTap: () => onEmbeddedTrack(null),
+                            ),
+                            for (final (i, track) in subtitleTracks.indexed)
                               _ToolChip(
-                                label: '清除',
-                                selected: false,
-                                onTap: onClearManualSub,
+                                label:
+                                    track.label ??
+                                    track.language ??
+                                    '内嵌 ${i + 1}',
+                                selected: embeddedTrackId == track.id,
+                                onTap: () => onEmbeddedTrack(track.id),
                               ),
+                          ]),
+                        if (embeddedTrackId == null && subCharset != null)
+                          _section('编码识别', [
+                            Text(subCharset!, style: YbText.caption),
+                          ]),
+                        if (embeddedTrackId == null)
+                          _section('来源', [
+                            ConstrainedBox(
+                              constraints: const BoxConstraints(maxWidth: 230),
+                              child: Text(
+                                subLabel ??
+                                    (subEnabled
+                                        ? (subLoading ? '读取中…' : '未找到同名字幕')
+                                        : '已关闭'),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: YbText.caption.copyWith(
+                                  fontSize: 11.5,
+                                  color: YbColors.text.withValues(alpha: 0.5),
+                                ),
+                              ),
+                            ),
+                          ]),
+                        Padding(
+                          padding: const EdgeInsets.only(
+                            left: 6,
+                            right: 6,
+                            top: 2,
+                          ),
+                          child: Row(
+                            children: [
+                              _ToolChip(
+                                label: '选择字幕文件',
+                                selected: false,
+                                onTap: onPickSubtitle,
+                              ),
+                              if (hasManualSub) ...[
+                                const SizedBox(width: 6),
+                                _ToolChip(
+                                  label: '清除',
+                                  selected: false,
+                                  onTap: onClearManualSub,
+                                ),
+                              ],
                             ],
-                          ],
+                          ),
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
                 _PanelTab.audio => Padding(
@@ -3224,9 +3657,7 @@ class _ToolsPanel extends StatelessWidget {
               ),
             ),
           ),
-          Expanded(
-            child: Wrap(spacing: 6, runSpacing: 6, children: children),
-          ),
+          Expanded(child: Wrap(spacing: 6, runSpacing: 6, children: children)),
         ],
       ),
     );
@@ -3343,8 +3774,8 @@ class _LevelPill extends StatelessWidget {
             brightness
                 ? Icons.wb_sunny_rounded
                 : (value <= 0.001
-                    ? Icons.volume_off_rounded
-                    : Icons.volume_up_rounded),
+                      ? Icons.volume_off_rounded
+                      : Icons.volume_up_rounded),
             size: 15,
             color: YbColors.accent,
           ),
@@ -3412,8 +3843,8 @@ class _LevelHud extends StatelessWidget {
           brightness
               ? Icons.wb_sunny_rounded
               : (value <= 0.001
-                  ? Icons.volume_off_rounded
-                  : Icons.volume_up_rounded),
+                    ? Icons.volume_off_rounded
+                    : Icons.volume_up_rounded),
           size: 15,
           color: YbColors.accent.withValues(alpha: 0.92),
         ),

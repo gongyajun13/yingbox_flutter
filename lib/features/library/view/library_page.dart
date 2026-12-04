@@ -204,8 +204,21 @@ class _LibraryPageState extends ConsumerState<LibraryPage>
                           : const SizedBox(width: double.infinity),
                     ),
                   ),
+                  if (!granted && all.isNotEmpty)
+                    SliverToBoxAdapter(
+                      child: Align(
+                        alignment: Alignment.centerLeft,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                          child: TextButton(
+                            onPressed: _requestMediaAccess,
+                            child: const Text('授权显示设备上的其他视频'),
+                          ),
+                        ),
+                      ),
+                    ),
                   // ---- 文件夹标签 ----
-                  if (folders.isNotEmpty && granted)
+                  if (folders.isNotEmpty)
                     SliverToBoxAdapter(
                       child: Padding(
                         padding: const EdgeInsets.only(top: YbSpace.x4),
@@ -219,7 +232,7 @@ class _LibraryPageState extends ConsumerState<LibraryPage>
                         ),
                       ),
                     ),
-                  if (granted && visible.isNotEmpty)
+                  if (visible.isNotEmpty)
                     SliverToBoxAdapter(
                       child: Padding(
                         padding: const EdgeInsets.fromLTRB(
@@ -293,7 +306,7 @@ class _LibraryPageState extends ConsumerState<LibraryPage>
       ];
     }
 
-    if (!granted) {
+    if (!granted && (data.value?.videos.isEmpty ?? true)) {
       return [
         SliverFillRemaining(
           hasScrollBody: false,
@@ -302,16 +315,7 @@ class _LibraryPageState extends ConsumerState<LibraryPage>
             title: '需要读取本地视频',
             message: '映匣只读取系统媒体库里的视频条目，不上传、不写回。',
             actionLabel: '授予权限',
-            onAction: () async {
-              final ok = await ref
-                  .read(libraryControllerProvider.notifier)
-                  .requestPermission();
-              if (!ok && mounted) {
-                ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-                  const SnackBar(content: Text('未获得权限，可到系统设置里手动开启')),
-                );
-              }
-            },
+            onAction: _requestMediaAccess,
           ),
         ),
       ];
@@ -415,6 +419,15 @@ class _LibraryPageState extends ConsumerState<LibraryPage>
         await _rename(video);
       case _VideoAction.delete:
         await _delete(video);
+    }
+  }
+
+  Future<void> _requestMediaAccess() async {
+    final granted = await ref
+        .read(libraryControllerProvider.notifier)
+        .requestPermission();
+    if (!granted && mounted) {
+      _toast('未获得权限，可到系统设置里手动开启');
     }
   }
 
@@ -547,7 +560,9 @@ class _LibraryPageState extends ConsumerState<LibraryPage>
 
   List<_Group> _groupsFor(List<YbLocalVideo> items, LibrarySort sort) {
     final cached = _groups;
-    if (cached != null && identical(items, _groupsFrom) && sort == _groupsSort) {
+    if (cached != null &&
+        identical(items, _groupsFrom) &&
+        sort == _groupsSort) {
       return cached;
     }
     final next = _group(items, sort);

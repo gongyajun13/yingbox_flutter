@@ -11,6 +11,8 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import com.yingbox.yingbox_core.download.YbDownloadBridge
+import com.yingbox.yingbox_core.download.YbDownloadedIndex
 import com.yingbox.yingbox_core.media.YbMediaStore
 import com.yingbox.yingbox_core.media.YbSubtitles
 import com.yingbox.yingbox_core.player.YbIjkTexturePlayer
@@ -49,6 +51,7 @@ class YingboxCorePlugin :
     private val players = mutableMapOf<Long, YbPlayerHandle>()
 
     private var appContext: Context? = null
+    private var downloads: YbDownloadBridge? = null
 
     /// 缩略图抽帧很重（单张百毫秒级），放主线程会把滚动拖到 ANR。
     /// 用带 Looper 的 HandlerThread 串行处理：EMUI 的 MediaMetadataRetriever
@@ -69,6 +72,7 @@ class YingboxCorePlugin :
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         textureRegistry = binding.textureRegistry
         appContext = binding.applicationContext
+        downloads = YbDownloadBridge(binding.applicationContext, binding.binaryMessenger) { activity }
         if (thumbThread == null) {
             thumbThread = HandlerThread("yb-thumb").also { it.start() }
             thumbHandler = Handler(thumbThread!!.looper)
@@ -80,6 +84,8 @@ class YingboxCorePlugin :
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
+        downloads?.dispose()
+        downloads = null
         channel.setMethodCallHandler(null)
         events.setStreamHandler(null)
         sink = null
@@ -110,7 +116,8 @@ class YingboxCorePlugin :
                 if (uri.isNullOrBlank() || player == null) {
                     result.error("bad_args", "缺少播放器或地址", null)
                 } else {
-                    player.open(uri)
+                    if (player is YbTexturePlayer) player.open(uri, call.stringArg("title"))
+                    else player.open(uri)
                     result.success(null)
                 }
             }
@@ -129,6 +136,18 @@ class YingboxCorePlugin :
             "setSpeed" -> {
                 playerOf(call)?.setSpeed((call.argument<Double>("speed") ?: 1.0).toFloat())
                 result.success(null)
+            }
+            "selectSubtitleTrack" -> {
+                val player = playerOf(call) as? YbTexturePlayer
+                result.success(player?.selectSubtitleTrack(call.stringArg("trackId")) ?: false)
+            }
+            "setMediaControls" -> {
+                val player = playerOf(call) as? YbTexturePlayer
+                result.success(player?.setMediaControls(
+                    call.argument<Boolean>("enabled") == true,
+                    call.argument<Boolean>("previous") == true,
+                    call.argument<Boolean>("next") == true,
+                ) ?: false)
             }
             "listAudioTracks" -> {
                 val player = playerOf(call)
@@ -149,17 +168,18 @@ class YingboxCorePlugin :
             }
             "pickVideo" -> pickVideo(result)
             "listVideos" -> {
-                val host = activity
+                val host = appContext
                 if (host == null) {
-                    result.error("no_activity", "缺少 Activity", null)
+                    result.error("no_context", "缺少应用上下文", null)
                 } else {
-                    val limit = (call.argument<Number>("limit")?.toInt() ?: 800)
-                    result.success(YbMediaStore.listVideos(host, limit))
+                    val limit = (call.argument<Number>("limit")?.toInt() ?: 800).coerceAtLeast(0)
+                    val includeDeviceLibrary = hasMediaPermission()
+                    mediaWork(result) { YbMediaStore.listVideos(host, limit, includeDeviceLibrary) }
                 }
             }
             "loadThumbnail" -> {
                 val host = appContext
-                val id = call.stringArg("id")?.toLongOrNull()
+                val id = call.stringArg("id")
                 val size = (call.argument<Number>("size")?.toInt() ?: 480)
                 if (host == null || id == null) {
                     result.error("bad_args", "缺少 Context 或视频 id", null)
@@ -233,18 +253,13 @@ class YingboxCorePlugin :
                     // 字幕可能几 MB，读盘与解码放到后台线程
                     Thread {
                         val decoded = runCatching {
-                            YbSubtitles.readText(host, Uri.parse(subUri))
+                            YbSubtitles.read(host, Uri.parse(subUri), call.stringArg("name"))
                         }.getOrNull()
                         mainHandler.post {
                             if (decoded == null) {
                                 result.error("failed", "字幕文件读取失败", null)
                             } else {
-                                result.success(
-                                    mapOf(
-                                        "text" to decoded.first,
-                                        "charset" to decoded.second,
-                                    )
-                                )
+                                result.success(decoded)
                             }
                         }
                     }.start()
@@ -362,20 +377,41 @@ class YingboxCorePlugin :
         val result: Result,
     )
 
+    private fun mediaWork(result: Result, work: () -> Any?) {
+        val worker = thumbHandler
+        if (worker == null) {
+            result.error("no_context", "媒体库尚未初始化", null)
+            return
+        }
+        worker.post {
+            val outcome = runCatching(work)
+            mainHandler.post {
+                outcome.fold(result::success) {
+                    result.error("failed", it.localizedMessage ?: "媒体库操作失败", null)
+                }
+            }
+        }
+    }
+
     private fun startEdit(call: MethodCall, result: Result, kind: String) {
         val host = activity
         if (host == null) {
             result.error("no_activity", "缺少 Activity", null)
             return
         }
-        val id = call.stringArg("id")?.toLongOrNull()
-        if (id == null) {
-            result.error("bad_args", "缺少视频 id", null)
-            return
-        }
+        val rawId = call.stringArg("id").orEmpty()
         val name = if (kind == KIND_RENAME) call.stringArg("name")?.trim() else null
         if (kind == KIND_RENAME && name.isNullOrEmpty()) {
             result.error("bad_args", "文件名不能为空", null)
+            return
+        }
+        if (YbDownloadedIndex.isVideoId(rawId)) {
+            mediaWork(result) { YbDownloadedIndex.edit(host.applicationContext, rawId, name) }
+            return
+        }
+        val id = rawId.toLongOrNull()
+        if (id == null) {
+            result.error("bad_args", "缺少视频 id", null)
             return
         }
         if (pendingEdit != null || pendingWriteResult != null) {

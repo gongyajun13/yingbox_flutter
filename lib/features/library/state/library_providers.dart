@@ -51,11 +51,8 @@ class LibraryController extends AsyncNotifier<LibraryData> {
 
   Future<LibraryData> _load() async {
     final granted = await YbMedia.hasPermission();
-    if (!granted) {
-      return const LibraryData(granted: false, videos: []);
-    }
     final videos = await YbMedia.listVideos();
-    return LibraryData(granted: true, videos: videos);
+    return LibraryData(granted: granted, videos: videos);
   }
 
   Future<void> reload() async {
@@ -66,12 +63,7 @@ class LibraryController extends AsyncNotifier<LibraryData> {
   /// 申请读取权限；拿到后立即重扫。
   Future<bool> requestPermission() async {
     final granted = await YbMedia.requestPermission();
-    if (granted) {
-      await reload();
-    } else {
-      // 明确把“未授权”写回状态，页面据此显示引导
-      state = const AsyncData(LibraryData(granted: false, videos: []));
-    }
+    await reload();
     return granted;
   }
 }
@@ -143,7 +135,7 @@ final libraryFoldersProvider = Provider<List<(String, int)>>((ref) {
 /// 过滤 + 排序后的列表。
 final visibleVideosProvider = Provider<List<YbLocalVideo>>((ref) {
   final data = ref.watch(libraryControllerProvider).value;
-  if (data == null || !data.granted) return const [];
+  if (data == null) return const [];
   final query = ref.watch(libraryQueryProvider);
   final keyword = query.keyword.trim().toLowerCase();
 

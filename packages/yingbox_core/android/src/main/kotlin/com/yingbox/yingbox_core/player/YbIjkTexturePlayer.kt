@@ -194,7 +194,7 @@ internal class YbIjkTexturePlayer(
 
     override fun setSpeed(speed: Float) {
         val p = player ?: return
-        val s = speed.coerceIn(0.25f, 4f)
+        val s = speed.coerceIn(0.25f, 6f)
         runCatching { p.setSpeed(s) }
             .onFailure { Log.w("YbIjk", "setSpeed($s) failed", it) }
         Log.i("YbIjk", "setSpeed -> $s")

@@ -5,6 +5,8 @@ import android.content.Context
 import android.net.Uri
 import android.provider.MediaStore
 import java.nio.ByteBuffer
+import androidx.media3.extractor.text.SubtitleParser
+import androidx.media3.extractor.text.ttml.TtmlParser
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
@@ -17,7 +19,7 @@ import java.nio.charset.CodingErrorAction
  */
 object YbSubtitles {
 
-    private val EXTENSIONS = setOf("srt", "vtt")
+    private val EXTENSIONS = setOf("srt", "vtt", "ttml", "dfxp")
     private val ZH_HINTS = listOf("zh", "chs", "cht", "简", "繁", "中文", "中字")
 
     /** 用于区分 GB18030 与 Big5 的常用字（命中的字数越多越像简体/繁体中文） */
@@ -103,10 +105,32 @@ object YbSubtitles {
         }.getOrNull()
 
     /** 读取字幕文件并按 BOM/内容推断字符集解码。 */
-    fun readText(context: Context, uri: Uri): Pair<String, String> {
+    fun read(context: Context, uri: Uri, name: String?): Map<String, Any?>? {
+        val (text, charset) = readText(context, uri) ?: return null
+        val format = name?.substringAfterLast('.')?.lowercase()
+        if (format !in setOf("ttml", "dfxp") && !Regex("""<(?:[\w.-]+:)?tt(?:\s|>)""").containsMatchIn(text.take(2048))) {
+            return mapOf("text" to text, "charset" to charset)
+        }
+        // XML 的 encoding 指声明解码前的字节流。这里已经转换为 UTF-8。
+        val bytes = text.replaceFirst(Regex("""^\s*<\?xml[^?]*\?>"""), "").toByteArray()
+        val cues = mutableListOf<Map<String, Any>>()
+        TtmlParser().parse(bytes, SubtitleParser.OutputOptions.allCues()) { group ->
+            val line = group.cues.mapNotNull { it.text?.toString() }.joinToString("\n")
+            if (line.isNotBlank() && group.startTimeUs >= 0 && group.endTimeUs > group.startTimeUs) {
+                cues.add(mapOf(
+                    "startMs" to group.startTimeUs / 1000,
+                    "endMs" to group.endTimeUs / 1000,
+                    "text" to line,
+                ))
+            }
+        }
+        return mapOf("charset" to charset, "cues" to cues)
+    }
+
+    private fun readText(context: Context, uri: Uri): Pair<String, String>? {
         val bytes = runCatching {
             context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-        }.getOrNull() ?: return "" to "UTF-8"
+        }.getOrNull() ?: return null
         return decode(bytes)
     }
 

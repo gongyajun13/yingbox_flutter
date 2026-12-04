@@ -50,6 +50,9 @@ android {
     dependencies {
         // 播放内核：与原生工程保持同一 Media3 版本
         implementation("androidx.media3:media3-exoplayer:1.8.0")
+        implementation("androidx.media3:media3-session:1.8.0")
+        implementation("androidx.media3:media3-transformer:1.8.0")
+        implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
         implementation("androidx.media3:media3-exoplayer-hls:1.8.0")
         implementation("androidx.media3:media3-exoplayer-dash:1.8.0")
 

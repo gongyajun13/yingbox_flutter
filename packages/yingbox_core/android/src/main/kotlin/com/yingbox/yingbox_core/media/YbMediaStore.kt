@@ -15,6 +15,8 @@ import android.os.Build
 import android.media.MediaScannerConnection
 import android.provider.DocumentsContract
 import android.provider.MediaStore
+import com.yingbox.yingbox_core.download.YbDownloadedIndex
+import com.yingbox.yingbox_core.download.YbDownloadStorage
 import java.io.File
 
 /**
@@ -29,9 +31,50 @@ internal object YbMediaStore {
 
     private const val COLUMN_RELATIVE_PATH = "_relative_path_compat"
 
-    fun listVideos(context: Context, limit: Int = 800): List<Map<String, Any?>> {
+    fun listVideos(
+        context: Context,
+        limit: Int = 800,
+        includeDeviceLibrary: Boolean = true,
+    ): List<Map<String, Any?>> {
+        val downloads = YbDownloadedIndex.validate(context)
+        val downloadedPaths = downloads.mapNotNullTo(mutableSetOf()) {
+            it.mediaStorePath.takeIf(String::isNotBlank)
+        }
+        val regular = if (includeDeviceLibrary) {
+            try {
+                listDeviceVideos(context, limit, downloadedPaths)
+            } catch (_: SecurityException) {
+                emptyList()
+            }
+        } else emptyList()
+        val downloaded = downloads.map { entry ->
+            val folder = entry.mediaStorePath.takeIf(String::isNotBlank)?.let { File(it).parentFile?.name }
+                ?: YbDownloadStorage.targetDisplayName(context, Uri.parse(entry.treeUri))
+            mapOf(
+                "id" to YbDownloadedIndex.videoId(entry.docUri),
+                "uri" to entry.docUri,
+                "title" to entry.displayName,
+                "durationMs" to entry.durationMs,
+                "sizeBytes" to entry.sizeBytes,
+                "width" to entry.width,
+                "height" to entry.height,
+                "dateModifiedMs" to entry.registeredAt,
+                "mimeType" to YbDownloadStorage.mimeFromName(entry.displayName),
+                "folder" to folder,
+            )
+        }
+        return (downloaded + regular)
+            .sortedByDescending { it["dateModifiedMs"] as? Long ?: 0L }
+            .take(limit)
+    }
+
+    private fun listDeviceVideos(
+        context: Context,
+        limit: Int,
+        downloadedPaths: Set<String>,
+    ): List<Map<String, Any?>> {
         val api29 = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
-        val projection = arrayOf(
+        val projection = listOf(
             MediaStore.Video.Media._ID,
             MediaStore.Video.Media.DISPLAY_NAME,
             MediaStore.Video.Media.DURATION,
@@ -40,12 +83,12 @@ internal object YbMediaStore {
             MediaStore.Video.Media.HEIGHT,
             MediaStore.Video.Media.DATE_MODIFIED,
             MediaStore.Video.Media.MIME_TYPE,
-            if (api29) MediaStore.Video.Media.RELATIVE_PATH else MediaStore.Video.Media.DATA,
-        )
+            MediaStore.Video.Media.DATA,
+        ) + if (api29) listOf(MediaStore.Video.Media.RELATIVE_PATH) else emptyList()
         val results = mutableListOf<Map<String, Any?>>()
         context.contentResolver.query(
             MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-            projection,
+            projection.toTypedArray(),
             null,
             null,
             "${MediaStore.Video.Media.DATE_MODIFIED} DESC",
@@ -60,7 +103,9 @@ internal object YbMediaStore {
             val mimeColumn = cursor.getColumnIndex(MediaStore.Video.Media.MIME_TYPE)
             val pathColumn = cursor.getColumnIndex(if (api29) MediaStore.Video.Media.RELATIVE_PATH else MediaStore.Video.Media.DATA)
 
-            while (cursor.moveToNext() && results.size < limit) {
+            val dataColumn = cursor.getColumnIndex(MediaStore.Video.Media.DATA)
+            while (results.size < limit && cursor.moveToNext()) {
+                if (dataColumn >= 0 && cursor.getString(dataColumn) in downloadedPaths) continue
                 val id = cursor.getLong(idColumn)
                 val uri = ContentUris.withAppendedId(
                     MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
@@ -102,11 +147,21 @@ internal object YbMediaStore {
      * 失败或低版本再退回本地 MediaMetadataRetriever 抽帧；都拿不到返回 null，
      * 交给 Dart 侧画「未冲洗底片」的占位。
      */
-    fun thumbnail(context: Context, id: Long, sizePx: Int): String? {
-        val uri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id)
+    fun thumbnail(context: Context, id: String, sizePx: Int): String? {
+        val mediaId = id.toLongOrNull()
+        val uri: Uri
+        val cacheKey: String
+        if (mediaId != null) {
+            uri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, mediaId)
+            cacheKey = mediaId.toString()
+        } else {
+            val download = YbDownloadedIndex.findVideo(context, id) ?: return null
+            uri = Uri.parse(download.docUri)
+            cacheKey = "download-${id.hashCode()}-${download.registeredAt}"
+        }
         val dir = File(context.cacheDir, "yb_thumbs").apply { mkdirs() }
         // v2 前缀：旧缓存里可能是系统占位图，换名避开
-        val file = File(dir, "v2-$id-$sizePx.jpg")
+        val file = File(dir, "v2-$cacheKey-$sizePx.jpg")
         if (file.exists() && file.length() > 0) return file.absolutePath
 
         // 29+ 先让 MediaProvider 出缩略图：解码在系统侧完成，

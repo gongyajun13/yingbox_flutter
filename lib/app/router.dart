@@ -8,6 +8,7 @@ import '../dev/spike_probe_page.dart';
 import '../features/downloads/view/downloads_page.dart';
 import '../features/home/view/home_page.dart';
 import '../features/library/view/library_page.dart';
+import '../features/online/view/online_page.dart';
 import '../features/player/view/player_page.dart';
 import '../features/settings/view/settings_page.dart';
 import '../features/shell/view/yb_shell.dart';
@@ -17,6 +18,7 @@ abstract final class YbRoutes {
   static const library = '/library';
   static const downloads = '/downloads';
   static const settings = '/settings';
+  static const online = '/online';
   static const player = '/player';
   static const spike = '/dev/spike';
 }
@@ -63,6 +65,11 @@ final routerProvider = Provider<GoRouter>((ref) {
         ],
       ),
       GoRoute(
+        path: YbRoutes.online,
+        parentNavigatorKey: _rootKey,
+        builder: (_, _) => const OnlinePage(),
+      ),
+      GoRoute(
         path: YbRoutes.player,
         parentNavigatorKey: _rootKey,
         pageBuilder: (_, state) {
@@ -89,13 +96,11 @@ final routerProvider = Provider<GoRouter>((ref) {
                 builder: (context, _) {
                   // 进入：页面立即满不透明，用一层墨黑幕快速揭开，
                   // 避免下层媒体库透过淡入叠影；返回：正常淡出。
-                  final entering =
-                      animation.status != AnimationStatus.reverse;
+                  final entering = animation.status != AnimationStatus.reverse;
                   return Stack(
                     children: [
                       FadeTransition(
-                        opacity:
-                            entering ? kAlwaysCompleteAnimation : curved,
+                        opacity: entering ? kAlwaysCompleteAnimation : curved,
                         child: child,
                       ),
                       // 黑幕只在揭幕过程中存在，且永不拦截手势
@@ -104,8 +109,7 @@ final routerProvider = Provider<GoRouter>((ref) {
                           child: IgnorePointer(
                             child: FadeTransition(
                               opacity: ReverseAnimation(curved),
-                              child:
-                                  const ColoredBox(color: YbColors.bgBottom),
+                              child: const ColoredBox(color: YbColors.bgBottom),
                             ),
                           ),
                         ),

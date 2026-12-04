@@ -8,6 +8,9 @@ import android.os.Looper
 import android.view.Surface
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.MediaMetadata
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.text.CueGroup
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
@@ -26,7 +29,7 @@ import io.flutter.view.TextureRegistry
  * Flutter 侧只负责控件、手势与旋转。
  */
 internal class YbTexturePlayer(
-    context: Context,
+    private val context: Context,
     textureRegistry: TextureRegistry,
     private val emit: (Map<String, Any?>) -> Unit,
 ) : YbPlayerHandle {
@@ -51,6 +54,24 @@ internal class YbTexturePlayer(
     /** 同时作为纹理 ID 与播放器 ID 使用 */
     override val id: Long = entry.id()
 
+    private val sessionControls by lazy {
+        YbSessionPlayer(player) { direction ->
+            send(mapOf("type" to "mediaSkip", "direction" to direction))
+        }
+    }
+    private var mediaControlsEnabled = false
+
+    fun setMediaControls(enabled: Boolean, previous: Boolean, next: Boolean): Boolean {
+        if (!enabled) {
+            if (mediaControlsEnabled) YbPlaybackService.detach(context, sessionControls)
+            mediaControlsEnabled = false
+            return false
+        }
+        sessionControls.updateQueue(previous, next)
+        mediaControlsEnabled = YbPlaybackService.attach(context, sessionControls)
+        return mediaControlsEnabled
+    }
+
     var videoWidth: Int = 0
         private set
     var videoHeight: Int = 0
@@ -63,6 +84,7 @@ internal class YbTexturePlayer(
     init {
         texture.setDefaultBufferSize(DEFAULT_WIDTH, DEFAULT_HEIGHT)
         player.setVideoSurface(surface)
+        selectSubtitleTrack(null)
         player.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 send(
@@ -85,8 +107,20 @@ internal class YbTexturePlayer(
                 if (isPlaying) startTicker() else stopTicker()
             }
 
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int
+            ) {
+                emitProgress()
+            }
+
             override fun onTracksChanged(tracks: Tracks) {
                 send(mapOf("type" to "audioTracks", "tracks" to audioTracks()))
+                send(mapOf("type" to "subtitleTracks", "tracks" to subtitleTracks()))
+            }
+
+            override fun onCues(cueGroup: CueGroup) {
+                val text = cueGroup.cues.mapNotNull { it.text?.toString() }.joinToString("\n")
+                send(mapOf("type" to "subtitleCue", "text" to text))
             }
 
             override fun onVideoSizeChanged(videoSize: VideoSize) {
@@ -119,7 +153,21 @@ internal class YbTexturePlayer(
 
     override fun open(uri: String) {
         if (released) return
-        player.setMediaItem(MediaItem.fromUri(Uri.parse(uri)))
+        open(uri, null)
+    }
+
+    fun open(uri: String, title: String?) {
+        if (released) return
+        val source = Uri.parse(uri)
+        val item = MediaItem.Builder().setUri(source)
+            .setMediaMetadata(MediaMetadata.Builder().setTitle(title).build())
+        if (source.scheme.equals("https", ignoreCase = true)) {
+            when (source.lastPathSegment?.substringAfterLast('.')?.lowercase()) {
+                "m3u8" -> item.setMimeType(MimeTypes.APPLICATION_M3U8)
+                "mpd" -> item.setMimeType(MimeTypes.APPLICATION_MPD)
+            }
+        }
+        player.setMediaItem(item.build())
         player.prepare()
         player.playWhenReady = true
     }
@@ -225,9 +273,44 @@ internal class YbTexturePlayer(
         return if (suffix == null) name else "$name · $suffix"
     }
 
+    private data class TextTrack(val group: Tracks.Group, val index: Int, val key: String)
+
+    private fun textTracks(): List<TextTrack> = buildList {
+        for ((groupIndex, group) in player.currentTracks.groups.withIndex()) {
+            if (group.type != C.TRACK_TYPE_TEXT) continue
+            for (index in 0 until group.length) {
+                if (!group.isTrackSupported(index)) continue
+                val format = group.getTrackFormat(index)
+                if (format.sampleMimeType in bitmapSubtitles) continue
+                add(TextTrack(group, index, "$groupIndex:$index:${format.id.orEmpty()}"))
+            }
+        }
+    }
+
+    fun subtitleTracks(): List<Map<String, Any?>> =
+        textTracks().map { track ->
+            val format = track.group.getTrackFormat(track.index)
+            mapOf("id" to track.key, "label" to format.label, "language" to format.language)
+        }
+
+    fun selectSubtitleTrack(key: String?): Boolean {
+        val track = key?.let { value -> textTracks().firstOrNull { it.key == value } }
+        val builder = player.trackSelectionParameters.buildUpon()
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, track == null)
+        if (track != null) {
+            builder.setOverrideForType(
+                TrackSelectionOverride(track.group.mediaTrackGroup, listOf(track.index))
+            )
+        }
+        player.trackSelectionParameters = builder.build()
+        return key == null || track != null
+    }
+
     override fun release() {
         if (released) return
         released = true
+        setMediaControls(false, false, false)
         stopTicker()
         player.clearVideoSurface()
         player.release()
@@ -278,6 +361,7 @@ internal class YbTexturePlayer(
     }
 
     private companion object {
+        val bitmapSubtitles = setOf("application/pgs", "application/dvbsubs", "application/vobsub")
         const val PROGRESS_INTERVAL_MS = 250L
         const val DEFAULT_WIDTH = 1280
         const val DEFAULT_HEIGHT = 720

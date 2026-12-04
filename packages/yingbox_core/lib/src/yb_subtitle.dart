@@ -23,10 +23,22 @@ class YbSubtitleFile {
 
 /// 解码后的字幕正文与字符集名称。
 class YbSubtitleText {
-  const YbSubtitleText({required this.text, required this.charset});
+  const YbSubtitleText({
+    required this.text,
+    required this.charset,
+    this.timedCues,
+  });
 
   final String text;
   final String charset;
+  final List<YbTimedSubtitle>? timedCues;
+}
+
+class YbTimedSubtitle {
+  const YbTimedSubtitle(this.startMs, this.endMs, this.text);
+  final int startMs;
+  final int endMs;
+  final String text;
 }
 
 /// 外挂字幕的原生能力：同目录匹配、SAF 选择、按字符集解码。
@@ -66,16 +78,26 @@ abstract final class YbSubtitle {
   }
 
   /// 读取并解码字幕正文；读不到返回 null。
-  static Future<YbSubtitleText?> read(String uri) async {
+  static Future<YbSubtitleText?> read(String uri, {String? name}) async {
     try {
       final raw = await _channel.invokeMapMethod<Object?, Object?>(
         'readSubtitle',
-        {'uri': uri},
+        {'uri': uri, 'name': name},
       );
       if (raw == null) return null;
       return YbSubtitleText(
         text: raw['text'] as String? ?? '',
         charset: raw['charset'] as String? ?? '',
+        timedCues: (raw['cues'] as List?)
+            ?.whereType<Map>()
+            .map(
+              (cue) => YbTimedSubtitle(
+                cue['startMs'] as int,
+                cue['endMs'] as int,
+                cue['text'] as String,
+              ),
+            )
+            .toList(),
       );
     } on PlatformException {
       return null;

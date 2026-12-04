@@ -69,6 +69,12 @@ class YbPlayerEvent {
       .map(YbAudioTrack.fromMap)
       .toList();
 
+  List<YbSubtitleTrack> get subtitleTracks =>
+      (data['tracks'] as List? ?? const [])
+          .whereType<Map>()
+          .map(YbSubtitleTrack.fromMap)
+          .toList();
+
   String? get state => data['state'] as String?;
   String? get message => data['message'] as String?;
 }
@@ -96,6 +102,19 @@ class YbAudioTrack {
   final bool selected;
   final String? language;
   final int channels;
+}
+
+class YbSubtitleTrack {
+  const YbSubtitleTrack(this.id, this.label, this.language);
+  factory YbSubtitleTrack.fromMap(Map<dynamic, dynamic> map) => YbSubtitleTrack(
+    map['id'] as String,
+    map['label'] as String?,
+    map['language'] as String?,
+  );
+
+  final String id;
+  final String? label;
+  final String? language;
 }
 
 /// 播放内核：ExoPlayer 覆盖主流容器，ijkplayer 兜底 WMV/ASF/RM/RMVB。
@@ -184,8 +203,30 @@ class YbPlayer {
   Stream<YbPlayerEvent> get events =>
       _channels[playerId]?.stream ?? const Stream.empty();
 
-  Future<void> open(String uri) =>
-      _channel.invokeMethod('open', {'playerId': playerId, 'uri': uri});
+  Future<void> open(String uri, {String? title}) => _channel.invokeMethod(
+    'open',
+    {'playerId': playerId, 'uri': uri, 'title': title},
+  );
+
+  Future<bool> selectSubtitleTrack(String? trackId) async =>
+      await _channel.invokeMethod<bool>('selectSubtitleTrack', {
+        'playerId': playerId,
+        'trackId': trackId,
+      }) ??
+      false;
+
+  Future<bool> setMediaControls({
+    required bool enabled,
+    required bool previous,
+    required bool next,
+  }) async =>
+      await _channel.invokeMethod<bool>('setMediaControls', {
+        'playerId': playerId,
+        'enabled': enabled,
+        'previous': previous,
+        'next': next,
+      }) ??
+      false;
 
   Future<void> play() => _channel.invokeMethod('play', {'playerId': playerId});
 

@@ -1,6 +1,13 @@
 package com.yingbox.player
 
+import android.app.PictureInPictureParams
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.Rect
+import android.os.Build
+import android.util.Rational
 import android.os.Handler
 import android.os.Looper
 import android.hardware.Sensor
@@ -17,8 +24,54 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 class MainActivity : FlutterActivity() {
+    private var pipChannel: MethodChannel? = null
+    private var pipRatio: Rational? = null
+    private var autoPip = false
+
+    private fun supportsPip(): Boolean = Build.VERSION.SDK_INT >= 26 &&
+        packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+
+    override fun getInitialRoute(): String? =
+        if (intent?.action == OPEN_DOWNLOADS) "/downloads" else super.getInitialRoute()
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.action == OPEN_DOWNLOADS) {
+            flutterEngine?.navigationChannel?.pushRouteInformation("/downloads")
+        }
+    }
+
+    private companion object {
+        const val OPEN_DOWNLOADS = "com.yingbox.player.download.OPEN_DOWNLOADS"
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        pipChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "yingbox/pip").apply {
+            setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "supported" -> result.success(supportsPip())
+                    "active" -> result.success(supportsPip() && isInPictureInPictureMode)
+                    "configure" -> {
+                        val width = call.argument<Int>("width") ?: 0
+                        val height = call.argument<Int>("height") ?: 0
+                        autoPip = call.argument<Boolean>("auto") == true && width > 0 && height > 0
+                        pipRatio = if (width > 0 && height > 0) {
+                            val ratio = width.toDouble() / height
+                            when {
+                                ratio > 2.39 -> Rational(239, 100)
+                                ratio < 1 / 2.39 -> Rational(100, 239)
+                                else -> Rational(width, height)
+                            }
+                        } else null
+                        if (supportsPip()) runCatching { setPictureInPictureParams(pipParams()) }
+                        result.success(null)
+                    }
+                    "enter" -> result.success(enterPip())
+                    else -> result.notImplemented()
+                }
+            }
+        }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "yingbox/device")
             .setMethodCallHandler { call, result ->
                 when (call.method) {
@@ -70,6 +123,47 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        pipChannel?.setMethodCallHandler(null)
+        pipChannel = null
+        super.cleanUpFlutterEngine(flutterEngine)
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (Build.VERSION.SDK_INT < 31 && autoPip) enterPip()
+    }
+
+    override fun onPictureInPictureModeChanged(active: Boolean, config: Configuration) {
+        super.onPictureInPictureModeChanged(active, config)
+        pipChannel?.invokeMethod("changed", active)
+    }
+
+    private fun enterPip(): Boolean {
+        if (!supportsPip() || pipRatio == null) return false
+        return runCatching { enterPictureInPictureMode(pipParams()) }.getOrDefault(false)
+    }
+
+    private fun pipParams(): PictureInPictureParams {
+        val builder = PictureInPictureParams.Builder()
+        pipRatio?.let { ratio ->
+            builder.setAspectRatio(ratio)
+            val bounds = Rect()
+            if (window.decorView.getGlobalVisibleRect(bounds)) {
+                val aspect = ratio.toDouble()
+                val width = minOf(bounds.width(), (bounds.height() * aspect).roundToInt())
+                val height = minOf(bounds.height(), (bounds.width() / aspect).roundToInt())
+                if (width > 0 && height > 0) {
+                    val left = bounds.centerX() - width / 2
+                    val top = bounds.centerY() - height / 2
+                    builder.setSourceRectHint(Rect(left, top, left + width, top + height))
+                }
+            }
+        }
+        if (Build.VERSION.SDK_INT >= 31) builder.setAutoEnterEnabled(autoPip)
+        return builder.build()
     }
 
     /** 读一次重力方向：横向握持返回 true（与系统是否锁定无关，400ms 内无数据按竖屏） */
