@@ -45,15 +45,20 @@ android {
         }
     }
 
-    buildTypes {
-        // spike 阶段与原生版共存，避免覆盖用户已装的映匣
-        debug {
-            applicationIdSuffix = ".spike"
+    signingConfigs {
+        // 与原生版同一把签名钥匙（app/yingbox.jks，*.jks 已被 .gitignore 排除），
+        // 保证 Flutter 包与蒲公英发布的原生包同包名同签名，可互相覆盖升级
+        create("release") {
+            storeFile = file("yingbox.jks")
+            storePassword = "yingbox1124"
+            keyAlias = "yingbox"
+            keyPassword = "yingbox1124"
         }
+    }
+
+    buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName("release")
         }
     }
 }

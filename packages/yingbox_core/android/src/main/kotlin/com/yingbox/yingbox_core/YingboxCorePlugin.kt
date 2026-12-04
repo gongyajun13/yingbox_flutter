@@ -18,6 +18,8 @@ import com.yingbox.yingbox_core.media.YbSubtitles
 import com.yingbox.yingbox_core.player.YbIjkTexturePlayer
 import com.yingbox.yingbox_core.player.YbPlayerHandle
 import com.yingbox.yingbox_core.player.YbTexturePlayer
+import com.yingbox.yingbox_core.update.YbUpdateBridge
+import com.yingbox.yingbox_core.storage.YbStorageBridge
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.embedding.engine.plugins.activity.ActivityAware
 import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
@@ -52,6 +54,8 @@ class YingboxCorePlugin :
 
     private var appContext: Context? = null
     private var downloads: YbDownloadBridge? = null
+    private var updates: YbUpdateBridge? = null
+    private var storage: YbStorageBridge? = null
 
     /// 缩略图抽帧很重（单张百毫秒级），放主线程会把滚动拖到 ANR。
     /// 用带 Looper 的 HandlerThread 串行处理：EMUI 的 MediaMetadataRetriever
@@ -73,6 +77,8 @@ class YingboxCorePlugin :
         textureRegistry = binding.textureRegistry
         appContext = binding.applicationContext
         downloads = YbDownloadBridge(binding.applicationContext, binding.binaryMessenger) { activity }
+        updates = YbUpdateBridge(binding.applicationContext, binding.binaryMessenger) { activity }
+        storage = YbStorageBridge(binding.applicationContext, binding.binaryMessenger)
         if (thumbThread == null) {
             thumbThread = HandlerThread("yb-thumb").also { it.start() }
             thumbHandler = Handler(thumbThread!!.looper)
@@ -86,6 +92,10 @@ class YingboxCorePlugin :
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         downloads?.dispose()
         downloads = null
+        updates?.dispose()
+        updates = null
+        storage?.dispose()
+        storage = null
         channel.setMethodCallHandler(null)
         events.setStreamHandler(null)
         sink = null

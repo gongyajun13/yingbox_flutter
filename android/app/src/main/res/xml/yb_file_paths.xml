@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 仅开放应用私有目录下的 updates/（更新包下载目录） -->
+<paths>
+    <files-path
+        name="updates"
+        path="updates/" />
+</paths>

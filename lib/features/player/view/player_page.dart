@@ -145,7 +145,6 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   static const _pipChannel = MethodChannel('yingbox/pip');
   static const _autoPipKey = 'yb.autoPip';
   static const _mediaControlsKey = 'yb.mediaControls';
-  static const _holdSpeedKey = 'yb.holdSpeed';
 
   bool _pipSupported = false;
   bool _autoPip = false;
@@ -253,7 +252,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     _videoId = widget.videoId;
     final prefs = ref.read(preferencesProvider);
     _speed = prefs.getDouble(_speedKey) ?? 1;
-    _holdSpeed = (prefs.getDouble(_holdSpeedKey) ?? 2).clamp(2, 6);
+    // 长按倍速起始档跟随播放偏好（唯一事实源），不再单独记忆上次值
+    _holdSpeed = ref.read(playbackPrefsProvider).holdSpeed.clamp(2, 6);
     _autoPip = prefs.getBool(_autoPipKey) ?? false;
     _mediaControls = prefs.getBool(_mediaControlsKey) ?? false;
     _autoNext = prefs.getBool(_autoNextKey) ?? true;
@@ -457,11 +457,11 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     _pulse.stop();
     _pulse.reset();
     _player?.setSpeed(_speed);
+    // 本次长按的滑动只作临时探索；结束即回到偏好默认档，下次长按从那里起步
     setState(() {
       _speedHud = false;
-      _holdSpeed = _holdSpeed.roundToDouble();
+      _holdSpeed = ref.read(playbackPrefsProvider).holdSpeed;
     });
-    ref.read(preferencesProvider).setDouble(_holdSpeedKey, _holdSpeed);
   }
 
   Future<void> _downloadOnlineVideo() async {
@@ -536,9 +536,12 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     _switching = true;
     _endHoldSpeed();
     final old = _player;
-    final nextEngine = ybNeedsIjk(v.uri, displayName: v.title)
-        ? YbEngine.ijk
-        : YbEngine.exo;
+    final nextEngine = switch (ref.read(playbackPrefsProvider).engineMode) {
+      YbEngineMode.exo => YbEngine.exo,
+      YbEngineMode.ijk => YbEngine.ijk,
+      YbEngineMode.auto =>
+        ybNeedsIjk(v.uri, displayName: v.title) ? YbEngine.ijk : YbEngine.exo,
+    };
     final reuse = old?.engine == YbEngine.exo && nextEngine == YbEngine.exo
         ? old
         : null;
@@ -856,8 +859,9 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   Future<void> _bindPlayer({YbPlayer? reuse}) async {
     final uri = _uri!;
     final repo = _repo;
+    final playbackPrefs = ref.read(playbackPrefsProvider);
     var resume = 0;
-    if (repo != null) {
+    if (repo != null && playbackPrefs.autoResume) {
       try {
         final saved = await repo.of(uri);
         resume = saved?.resumePositionMs ?? 0;
@@ -867,9 +871,12 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     }
 
     try {
-      final engine = ybNeedsIjk(uri, displayName: _title)
-          ? YbEngine.ijk
-          : YbEngine.exo;
+      final engine = switch (playbackPrefs.engineMode) {
+        YbEngineMode.exo => YbEngine.exo,
+        YbEngineMode.ijk => YbEngine.ijk,
+        YbEngineMode.auto =>
+          ybNeedsIjk(uri, displayName: _title) ? YbEngine.ijk : YbEngine.exo,
+      };
       _engine = engine;
       // 档位随内核变化：超出当前内核上限的倍速回落到就近档
       if (!_speeds.contains(_speed)) {

@@ -49,8 +49,25 @@ android {
         test.java.srcDirs += "src/test/kotlin"
     }
 
+    // 与原生版同源的更新服务配置：env 优先、gradle 属性兜底，均不进仓库
+    buildFeatures {
+        buildConfig = true
+    }
+
     defaultConfig {
         minSdk = 24
+
+        def updateCheckUrl = System.getenv("PGYER_UPDATE_CHECK_URL")
+                ?: (project.findProperty("yingbox.updateCheckUrl") ?: "")
+        def pgyerAppKey = System.getenv("PGYER_APP_KEY")
+                ?: (project.findProperty("yingbox.pgyerAppKey") ?: "")
+        def pgyerDownloadPage = System.getenv("PGYER_DOWNLOAD_PAGE")
+                ?: (project.findProperty("yingbox.pgyerDownloadPage")
+                        ?: "https://www.pgyer.com/yingxia-android")
+
+        buildConfigField "String", "UPDATE_CHECK_URL", "\"${updateCheckUrl}\""
+        buildConfigField "String", "PGYER_APP_KEY", "\"${pgyerAppKey}\""
+        buildConfigField "String", "PGYER_DOWNLOAD_PAGE", "\"${pgyerDownloadPage}\""
     }
 
     dependencies {
@@ -61,6 +78,8 @@ android {
         implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
         implementation("androidx.media3:media3-exoplayer-hls:1.8.0")
         implementation("androidx.media3:media3-exoplayer-dash:1.8.0")
+        // 更新安装走 FileProvider 共享 APK
+        implementation("androidx.core:core:1.13.1")
 
         testImplementation("org.jetbrains.kotlin:kotlin-test")
         testImplementation("org.mockito:mockito-core:5.0.0")
