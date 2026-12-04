@@ -4,6 +4,9 @@ version = "1.0-SNAPSHOT"
 buildscript {
     ext.kotlin_version = "2.2.20"
     repositories {
+        // 国内镜像优先，官方仓库兜底
+        maven { url "https://maven.aliyun.com/repository/google" }
+        maven { url "https://maven.aliyun.com/repository/central" }
         google()
         mavenCentral()
     }
@@ -16,6 +19,9 @@ buildscript {
 
 allprojects {
     repositories {
+        // 国内镜像优先，官方仓库兜底
+        maven { url "https://maven.aliyun.com/repository/google" }
+        maven { url "https://maven.aliyun.com/repository/central" }
         google()
         mavenCentral()
     }

@@ -107,39 +107,31 @@ object YbDownloadManager {
         )
     }
 
-    /** 发起下载：授权目录已存在则直接入队；否则 UI 先引导选目录。已下载完成的不再重复下载 */
-    fun enqueue(context: Context, url: String, title: String, treeUri: Uri?) {
+    data class EnqueueResult(val taskId: String, val alreadyExists: Boolean)
+
+    /** 返回 null 表示新任务需要先授权保存目录。已有任务的状态保持原样。 */
+    fun enqueue(context: Context, url: String, title: String, treeUri: Uri?): EnqueueResult? {
         val app = context.applicationContext
         val key = taskKeyOf(url)
-        var existing = YbDownloadStore.load(app).firstOrNull { it.key == key }
-        if (existing?.status == YbDownloadStatus.DONE) {
-            if (YbDownloadStorage.documentExists(app, existing.docUri)) return
-            if (!YbDownloadedIndex.isTreeReachable(app, existing.treeUri)) {
-                throw YbDownloadException("先前保存的文件暂时无法访问，请检查目录授权")
-            }
-            val missing = existing
-            YbDownloadedIndex.remove(app, missing.docUri)
-            // 外部删除已绕过视频库管理：清掉悬空 DONE 任务，重新建立下载。
-            YbDownloadStore.mutate(app) { tasks -> tasks.filterNot { it == missing } }
-            existing = null
-            refresh(app)
-        }
+        val existing = matchTask(YbDownloadStore.load(app), key, url)
         if (existing != null) {
-            // 已在任务列表（下载中/暂停/失败/已取消）→ 不重复建任务，非终态的直接续传
-            if (existing.status != YbDownloadStatus.RUNNING &&
-                existing.status != YbDownloadStatus.WAITING &&
-                existing.status != YbDownloadStatus.DONE
-            ) {
-                resume(app, existing.key)
-            }
-            return
+            val stale = existing.status == YbDownloadStatus.DONE &&
+                !YbDownloadStorage.documentExists(app, existing.docUri) &&
+                YbDownloadedIndex.isTreeReachable(app, existing.treeUri)
+            if (!stale) return EnqueueResult(existing.key, alreadyExists = true)
+        }
+        if (treeUri == null) return null
+        if (existing != null) {
+            // 文件已在应用外删除，清理旧记录后允许再次下载。
+            YbDownloadedIndex.remove(app, existing.docUri)
+            YbDownloadStore.mutate(app) { tasks -> tasks.filterNot { it == existing } }
         }
         YbDownloadStore.mutate(app) { tasks ->
             tasks + YbDownloadTask(
                 key = key,
                 url = url,
                 title = title,
-                treeUri = treeUri?.toString() ?: "",
+                treeUri = treeUri.toString(),
                 displayName = "",
                 partPath = "",
                 docUri = "",
@@ -152,6 +144,7 @@ object YbDownloadManager {
         }
         refresh(app)
         startService(app, YbDownloadService.ACTION_ENQUEUE, key)
+        return EnqueueResult(key, alreadyExists = false)
     }
 
     fun pause(context: Context, key: String) =
@@ -288,13 +281,18 @@ object YbDownloadManager {
     }
 
     /** 批量移除已完成记录但保留文件；一次落盘，避免逐条刷新列表。 */
-    fun dismissTasks(context: Context, keys: Set<String>) {
-        if (keys.isEmpty()) return
+    fun dismissTasks(context: Context, keys: Set<String>): Set<String> {
+        if (keys.isEmpty()) return emptySet()
         val app = context.applicationContext
+        val removed = mutableSetOf<String>()
         YbDownloadStore.mutate(app) { tasks ->
-            tasks.filterNot { it.key in keys && it.status == YbDownloadStatus.DONE }
+            tasks.forEach { task ->
+                if (task.key in keys && task.status == YbDownloadStatus.DONE) removed.add(task.key)
+            }
+            tasks.filterNot { it.key in removed }
         }
-        refresh(app)
+        if (removed.isNotEmpty()) refresh(app)
+        return removed
     }
 
     /** 视频库重命名下载文件后同步任务展示名与 SAF 文档地址。 */

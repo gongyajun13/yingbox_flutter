@@ -471,13 +471,15 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     _syncPip();
     bool isActive() => mounted && !_onlineClosing;
     try {
-      final queued = await enqueueVideoDownload(
-        ref,
+      final result = await enqueueVideoDownload(
         link,
         _title ?? '',
         isActive: isActive,
       );
-      if (mounted && queued && !_onlineClosing) {
+      if (!mounted || _onlineClosing || result == null) return;
+      if (result.alreadyExists) {
+        DownloadQueueToast.showExisting(context);
+      } else {
         DownloadQueueToast.show(context);
       }
     } on PlatformException catch (error) {
@@ -891,6 +893,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       }
     } catch (e) {
       if (!mounted) return;
+      _kb.stop(); // 错误态不再呼吸：黑色底上的 KenBurns 同样会持续拉帧
       setState(() {
         _error = e is PlatformException ? (e.message ?? '播放失败') : '$e';
         _buffering = false;
@@ -2394,19 +2397,24 @@ class _PlayerStage extends StatelessWidget {
               child: Center(child: coverLayer),
             ),
           ),
-          // 首帧前与中途 seek/缓冲都显示，淡入避免闪一下
+          // 首帧前与中途 seek/缓冲都显示，淡入避免闪一下。
+          // 隐藏后必须冻结转圈动画（TickerMode）：不然 120Hz 下透明的
+          // CircularProgressIndicator 会持续按帧调度，页面常驻 70%+ CPU
           if (error == null)
             Center(
               child: AnimatedOpacity(
                 opacity: buffering || !settled ? 1 : 0,
                 duration: const Duration(milliseconds: 140),
                 curve: YbMotion.curve,
-                child: const SizedBox(
-                  width: 22,
-                  height: 22,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 1.6,
-                    valueColor: AlwaysStoppedAnimation(YbColors.accent),
+                child: TickerMode(
+                  enabled: buffering || !settled,
+                  child: const SizedBox(
+                    width: 22,
+                    height: 22,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 1.6,
+                      valueColor: AlwaysStoppedAnimation(YbColors.accent),
+                    ),
                   ),
                 ),
               ),

@@ -139,15 +139,18 @@ internal class YbDownloadBridge(
                         throw YbDownloadException("暂不支持 DASH 下载，请使用直链或 HLS")
                     }
                     val dir = savedDirectory()
-                        ?: throw YbDownloadException("请先选择可写的下载目录")
                     val title = call.argument<String>("title").orEmpty().trim().ifBlank {
                         Uri.parse(url).lastPathSegment?.substringBeforeLast('.')?.ifBlank { null }
                             ?: "视频"
                     }
-                    withContext(Dispatchers.IO) {
+                    val queued = withContext(Dispatchers.IO) {
                         YbDownloadManager.enqueue(context, url, title, dir)
                     }
-                    requestNotificationsOnce()
+                    if (queued?.alreadyExists == false) requestNotificationsOnce()
+                    result.success(queued?.let {
+                        mapOf("taskId" to it.taskId, "alreadyExists" to it.alreadyExists)
+                    })
+                    return
                 }
                 "pause" -> YbDownloadManager.pause(context, key)
                 "resume" -> {
@@ -166,6 +169,18 @@ internal class YbDownloadBridge(
                         YbDownloadManager.deleteTask(context, key).deleted
                     }
                     if (deleted == 0) throw YbDownloadException("任务或文件无法删除，请稍后重试")
+                }
+                "dismissMany", "deleteMany" -> {
+                    val keys = call.argument<List<String>>("ids").orEmpty().toSet()
+                    val handled = withContext(Dispatchers.IO) {
+                        if (call.method == "dismissMany") {
+                            YbDownloadManager.dismissTasks(context, keys)
+                        } else {
+                            YbDownloadManager.deleteTasks(context, keys).deletedKeys
+                        }
+                    }
+                    result.success(handled.toList())
+                    return
                 }
                 "restart" -> {
                     if (savedDirectory() == null) {

@@ -15,6 +15,7 @@ import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import android.provider.DocumentsContract
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -66,7 +67,7 @@ class YbDownloadService : Service() {
                 activeJobs[key]?.join()
             }
             emptySet()
-        } ?: keys.filterTo(mutableSetOf()) { activeJobs[it]?.isActive == true }
+        } ?: keys.filterTo(mutableSetOf()) { activeJobs[it]?.isCompleted == false }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -77,7 +78,12 @@ class YbDownloadService : Service() {
     private val connections = ConcurrentHashMap<String, java.net.HttpURLConnection>()
     // 调度临界区：状态写入与 job 注册必须原子（否则暂停与补位调度交错会"复活"任务）
     private val schedulerLock = Any()
-    private var lastPersistAt = 0L
+    private class ProgressThrottle {
+        var lastPersistAt = -1000L
+        var lastUiEmitAt = -250L
+        var lastNotifyAt = -1000L
+    }
+
     @Volatile
     private var latestStartId = 0
 
@@ -302,6 +308,7 @@ class YbDownloadService : Service() {
         val job = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
             updateServiceNotification()
             val myJob = coroutineContext[Job]!!
+            val progressThrottle = ProgressThrottle()
             try {
                 val result = if (YbDownloadStorage.isHlsUrl(task.url)) {
                     // m3u8：两阶段（分片下载 → 本地合并），暂停即时断流、分片级断点续传
@@ -312,14 +319,14 @@ class YbDownloadService : Service() {
                         object : YbHlsDownloader.HlsListener {
                             override fun onDownloadProgress(downloaded: Long, total: Long) {
                                 if (total > 0) {
-                                    updateHlsProgress(key, downloaded, total)
+                                    updateHlsProgress(key, downloaded, total, progressThrottle)
                                 } else {
                                     updateHlsBytes(key, downloaded)
                                 }
                             }
 
                             override fun onMergeProgress(percent: Int) {
-                                updateHlsMergeProgress(key, percent)
+                                updateHlsMergeProgress(key, percent, progressThrottle)
                             }
 
                             override fun onOutputExt(ext: String) {
@@ -344,7 +351,7 @@ class YbDownloadService : Service() {
                         resumeBytes,
                         object : YbHttpDownloader.ProgressListener {
                             override fun onProgress(downloaded: Long, total: Long) {
-                                updateProgress(key, downloaded, total)
+                                updateProgress(key, downloaded, total, progressThrottle)
                             }
 
                             override fun onYieldWait() {
@@ -562,11 +569,16 @@ class YbDownloadService : Service() {
     }
 
     /** HLS 分片下载进度：按"已下载字节 / 动态估算总量"落盘与展示（与直链同语义，总量为约值） */
-    private fun updateHlsProgress(key: String, downloaded: Long, total: Long) {
+    private fun updateHlsProgress(
+        key: String,
+        downloaded: Long,
+        total: Long,
+        throttle: ProgressThrottle,
+    ) {
         YbDownloadManager.updateLiveProgress(key, downloaded, total)
-        val now = System.currentTimeMillis()
-        if (now - lastPersistAt >= 1000) {
-            lastPersistAt = now
+        val now = SystemClock.elapsedRealtime()
+        if (now - throttle.lastPersistAt >= 1000) {
+            throttle.lastPersistAt = now
             YbDownloadStore.update(this, key) {
                 it.copy(downloaded = downloaded, total = total, phase = "")
             }
@@ -587,12 +599,16 @@ class YbDownloadService : Service() {
     }
 
     /** HLS 本地合并进度：分片已就绪，纯本地封装（不耗流量），按百分比展示 */
-    private fun updateHlsMergeProgress(key: String, percent: Int) {
+    private fun updateHlsMergeProgress(
+        key: String,
+        percent: Int,
+        throttle: ProgressThrottle,
+    ) {
         val p = percent.coerceIn(0, 99)
         YbDownloadManager.updateLiveMergeProgress(key, p)
-        val now = System.currentTimeMillis()
-        if (now - lastPersistAt >= 1000) {
-            lastPersistAt = now
+        val now = SystemClock.elapsedRealtime()
+        if (now - throttle.lastPersistAt >= 1000) {
+            throttle.lastPersistAt = now
             YbDownloadStore.update(this, key) {
                 it.copy(downloaded = p.toLong(), total = 100L, phase = "merging")
             }
@@ -613,27 +629,43 @@ class YbDownloadService : Service() {
         )
     }
 
-    private fun updateProgress(key: String, downloaded: Long, total: Long) {
-        // UI 进度走内存态直更（实时）；落盘节流到 1 秒一次（断点恢复以 .part
-        // 文件长度为准，落盘粒度只影响极端杀进程场景的显示一致性）
-        YbDownloadManager.updateLiveProgress(key, downloaded, total)
-        val now = System.currentTimeMillis()
-        if (now - lastPersistAt >= 1000 || (total > 0 && downloaded >= total)) {
-            lastPersistAt = now
+    private fun updateProgress(
+        key: String,
+        downloaded: Long,
+        total: Long,
+        throttle: ProgressThrottle,
+    ) {
+        // 分块回调非常密（64KB/块，10MB/s ≈ 150 次/秒），三路出口全部节流，
+        // 否则内存快照把 EventChannel 打成风暴、通知变成 Binder IPC 风暴，
+        // 全 app（包括与下载无关的页面切换）都会跟着卡顿：
+        // - UI 快照（StateFlow→Dart）：250ms 一次，进度条 4 帧/秒足够顺滑
+        // - 落盘：维持 1s 一次（断点恢复以 .part 文件长度为准，不受影响）
+        // - 通知：1s 一次，完成时立即发最终态
+        val now = SystemClock.elapsedRealtime()
+        val finished = total > 0 && downloaded >= total
+        if (now - throttle.lastUiEmitAt >= 250 || finished) {
+            throttle.lastUiEmitAt = now
+            YbDownloadManager.updateLiveProgress(key, downloaded, total)
+        }
+        if (now - throttle.lastPersistAt >= 1000 || finished) {
+            throttle.lastPersistAt = now
             YbDownloadStore.update(this, key) { t ->
                 t.copy(downloaded = downloaded, total = total)
             }
         }
         lastProgress[key] = longArrayOf(downloaded, total)
-        val percent = if (total > 0) (downloaded * 100 / total).toInt() else 0
-        updateNotification(
-            key,
-            "${YbDownloadStorage.formatBytes(this, downloaded)}/" +
-                "${YbDownloadStorage.formatBytes(this, total)}（$percent%）",
-            percent,
-            100,
-            ongoing = true,
-        )
+        if (now - throttle.lastNotifyAt >= 1000 || finished) {
+            throttle.lastNotifyAt = now
+            val percent = if (total > 0) (downloaded * 100 / total).toInt() else 0
+            updateNotification(
+                key,
+                "${YbDownloadStorage.formatBytes(this, downloaded)}/" +
+                    "${YbDownloadStorage.formatBytes(this, total)}（$percent%）",
+                percent,
+                100,
+                ongoing = true,
+            )
+        }
     }
 
     /** .part 拷贝到 SAF 目标目录，完成后删除 .part；拷贝中可被取消（保留 .part 供续传） */

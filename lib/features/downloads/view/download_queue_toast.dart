@@ -16,8 +16,12 @@ class DownloadQueueToast extends StatefulWidget {
   final GoRouter router;
   final Widget child;
 
-  static void show(BuildContext context) {
-    context.findAncestorStateOfType<_DownloadQueueToastState>()?._show();
+  static void show(BuildContext context, {String message = '已提交到下载队列'}) {
+    context.findAncestorStateOfType<_DownloadQueueToastState>()?._show(message);
+  }
+
+  static void showExisting(BuildContext context) {
+    show(context, message: '已有该视频的下载记录');
   }
 
   @override
@@ -26,6 +30,7 @@ class DownloadQueueToast extends StatefulWidget {
 
 class _DownloadQueueToastState extends State<DownloadQueueToast> {
   Timer? _dismissTimer;
+  String? _message;
 
   @override
   void initState() {
@@ -48,9 +53,10 @@ class _DownloadQueueToastState extends State<DownloadQueueToast> {
     super.dispose();
   }
 
-  void _show() {
+  void _show(String message) {
     _dismissTimer?.cancel();
     setState(() {
+      _message = message;
       _dismissTimer = Timer(const Duration(seconds: 3), _dismiss);
     });
   }
@@ -58,7 +64,10 @@ class _DownloadQueueToastState extends State<DownloadQueueToast> {
   void _dismiss() {
     if (_dismissTimer == null) return;
     _dismissTimer!.cancel();
-    setState(() => _dismissTimer = null);
+    setState(() {
+      _dismissTimer = null;
+      _message = null;
+    });
   }
 
   void _openDownloads() {
@@ -69,11 +78,12 @@ class _DownloadQueueToastState extends State<DownloadQueueToast> {
   @override
   Widget build(BuildContext context) {
     final yb = context.yb;
+    final message = _message;
     return Stack(
       fit: StackFit.expand,
       children: [
         widget.child,
-        if (_dismissTimer != null)
+        if (message != null)
           Positioned(
             top: 0,
             left: 0,
@@ -114,7 +124,7 @@ class _DownloadQueueToastState extends State<DownloadQueueToast> {
                             Expanded(
                               child: Semantics(
                                 liveRegion: true,
-                                child: Text('已提交到下载队列', style: yb.body),
+                                child: Text(message, style: yb.body),
                               ),
                             ),
                             TextButton(

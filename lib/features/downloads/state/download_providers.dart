@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:yingbox_core/yingbox_core.dart';
 
@@ -11,22 +12,18 @@ bool canDownloadVideo(Uri? uri) =>
     uri.host.isNotEmpty &&
     !uri.path.toLowerCase().endsWith('.mpd');
 
-Future<bool> enqueueVideoDownload(
-  WidgetRef ref,
+Future<YbDownloadEnqueueResult?> enqueueVideoDownload(
   String url,
   String title, {
   required bool Function() isActive,
 }) async {
-  final snapshot =
-      ref.read(downloadsProvider).value ??
-      await ref.read(downloadsProvider.future);
-  if (!isActive()) return false;
-  if (snapshot?.directory == null && !await pickDownloadDirectory()) {
-    return false;
-  }
-  if (!isActive()) return false;
-  await YbDownloads.enqueue(url, title);
-  return true;
+  if (!isActive()) return null;
+  final result = await YbDownloads.enqueue(url, title);
+  if (result != null || !isActive()) return result;
+  if (!await pickDownloadDirectory() || !isActive()) return null;
+  final retry = await YbDownloads.enqueue(url, title);
+  if (retry == null) throw PlatformException(code: 'download_directory');
+  return retry;
 }
 
 Future<bool> pickDownloadDirectory() async {
