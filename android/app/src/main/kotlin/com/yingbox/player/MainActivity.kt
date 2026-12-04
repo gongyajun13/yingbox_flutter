@@ -15,6 +15,8 @@ import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.media.AudioManager
+import android.net.Uri
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.view.WindowManager
 import io.flutter.embedding.android.FlutterActivity
@@ -31,14 +33,65 @@ class MainActivity : FlutterActivity() {
     private fun supportsPip(): Boolean = Build.VERSION.SDK_INT >= 26 &&
         packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
 
-    override fun getInitialRoute(): String? =
-        if (intent?.action == OPEN_DOWNLOADS) "/downloads" else super.getInitialRoute()
+    override fun getInitialRoute(): String? {
+        externalVideoRoute(intent)?.let { return it }
+        if (intent?.action == OPEN_DOWNLOADS) return "/downloads"
+        return super.getInitialRoute()
+    }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        externalVideoRoute(intent)?.let {
+            flutterEngine?.navigationChannel?.pushRouteInformation(it)
+            return
+        }
         if (intent.action == OPEN_DOWNLOADS) {
             flutterEngine?.navigationChannel?.pushRouteInformation("/downloads")
         }
+    }
+
+    /**
+     * 第三方 ACTION_VIEW 打开本地视频：把外部 uri 转成播放页路由。
+     *
+     * 优先用 ContentResolver 查显示名（content:// 地址无后缀，播放侧按
+     * 显示名判断 rmvb 等格式是否走 ijk）。读权限由来源方临时授予，若
+     * 同时给了持久授权则一并保存。
+     */
+    private fun externalVideoRoute(intent: Intent?): String? {
+        if (intent?.action != Intent.ACTION_VIEW) return null
+        val uri = intent.data
+            ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+            ?: return null
+        if (uri.scheme != "content" && uri.scheme != "file") return null
+        if (intent.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0 &&
+            intent.flags and Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION != 0
+        ) {
+            runCatching {
+                contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            }
+        }
+        val name = runCatching {
+            contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    cursor.getString(cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME))
+                } else null
+            }
+        }.getOrNull()?.takeIf { it.isNotBlank() }
+            ?: uri.lastPathSegment
+                ?.substringAfterLast('/')
+                ?.substringAfterLast(':')
+                ?.takeIf { it.isNotBlank() }
+            ?: "外部视频"
+        return "/player?uri=${Uri.encode(uri.toString())}&title=${Uri.encode(name)}"
     }
 
     private companion object {
